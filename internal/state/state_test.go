@@ -250,3 +250,19 @@ func TestRebootedSince(t *testing.T) {
 		t.Fatalf("非法时间应返回 false")
 	}
 }
+
+func TestRebootedSinceUptimeGrewAfterReboot(t *testing.T) {
+	prev := uptimeSeconds
+	uptimeSeconds = func() int64 { return 10000 } // 当前开机已运行 10000 秒
+	defer func() { uptimeSeconds = prev }()
+
+	// 记录写在 10 小时前、当时开机仅 600 秒；重启后当前运行时长已超过 600，
+	// 旧实现只看「当前运行时长 < 记录运行时长」会漏判。
+	rec := &RunRecord{
+		UpdatedAt:     time.Now().Add(-10 * time.Hour).Format(time.RFC3339),
+		UptimeSeconds: 600,
+	}
+	if !RebootedSince(rec) {
+		t.Fatalf("运行时长增长后仍应通过记录时间识别出已重启")
+	}
+}

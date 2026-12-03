@@ -378,16 +378,19 @@ func RebootedSince(rec *RunRecord) bool {
 	if rec == nil || rec.UpdatedAt == "" {
 		return false
 	}
-	// 优先使用单调递增的系统运行时长：记录中的运行时长大于当前运行时长即说明已重启。
-	if rec.UptimeSeconds > 0 {
-		return uptimeSeconds() < rec.UptimeSeconds
+	up := uptimeSeconds()
+	// 运行时长变小一定是重启过。
+	if rec.UptimeSeconds > 0 && up < rec.UptimeSeconds {
+		return true
 	}
-	// 兼容没有运行时长字段的旧记录：按更新时间的墙钟差与当前运行时长比较。
+	// 运行时长也可能在重启后又超过记录值（例如第一次开机不久就写入记录，
+	// 重启后过一段时间才再次运行工具）。此时用「记录时间 vs 当前开机时间」判断：
+	// 当前开机时间晚于记录时间，说明记录属于上一次启动。
 	t, err := time.Parse(time.RFC3339, rec.UpdatedAt)
 	if err != nil {
 		return false
 	}
-	return time.Since(t) > time.Duration(uptimeSeconds())*time.Second
+	return time.Since(t) > time.Duration(up)*time.Second
 }
 
 // Get 按键+值名查采集结果。
