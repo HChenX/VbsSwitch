@@ -317,6 +317,26 @@ func TestPlanDisablePendingDeepWhenAlreadyOff(t *testing.T) {
 	}
 }
 
+func TestPlanDisableDeepCompletedButBootSeqConsumedCleans(t *testing.T) {
+	s := newState(0)
+	setDword(s, state.KeyDeviceGuard, "EnableVirtualizationBasedSecurity", 0)
+	s.BCD.SecConfig = state.SecEntry{Exists: true, Description: bcd.SecDescription, Path: bcd.SecPath}
+	// 重启进入 SecConfig 后固件会清掉 bootsequence；此时条目只是遗留，必须清理，
+	// 不能仅凭 SecConfig.Exists 就认定还在等待重启（运行时长判断可能已失效）。
+	rec := &state.RunRecord{Completed: true, StageA: true, Deep: true,
+		UpdatedAt: time.Now().Format(time.RFC3339)}
+	p := PlanDisable(s, rec, false)
+	if !hasID(p, "bcd.secconfig.delete") {
+		t.Fatalf("bootsequence 已被固件消费时应清理遗留条目，实际 %v", ids(p))
+	}
+	if strings.Contains(notes(p), "尚未重启") {
+		t.Fatalf("不应再提示等待重启，实际 notes: %v", p.Notes)
+	}
+	if p.Deep || p.ModifiesConfig {
+		t.Fatalf("仅清理遗留条目不应进入深度阶段或标记修改配置，实际 deep=%v modifies=%v", p.Deep, p.ModifiesConfig)
+	}
+}
+
 func TestPlanDisableCleanupOnlyNotModifiesConfig(t *testing.T) {
 	s := newState(0)
 	setDword(s, state.KeyDeviceGuard, "EnableVirtualizationBasedSecurity", 0)

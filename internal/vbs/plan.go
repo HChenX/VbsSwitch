@@ -341,17 +341,17 @@ func PlanDisable(s *state.State, rec *state.RunRecord, forceDeep bool) *Plan {
 }
 
 // pendingDeepStage 判断上一轮深度阶段是否已执行但尚未重启确认。
+//
+// 唯一可靠的「仍在等待固件确认」标志是 {bootmgr} bootsequence 仍指向 SecConfig：
+// 只有它会真正让下一次启动进入 SecConfig；重启后固件通常会清除该值。
+// 不能仅凭 SecConfig 引导项存在就认定待确认：确认完成后条目仍会留在 BCD 中，
+// 若再遇到运行时长判断失效，就会把已经完成的流程误判为待重启，永远不清理。
 func pendingDeepStage(rec *state.RunRecord, s *state.State) bool {
 	if rec == nil || !rec.Completed || !rec.Deep || state.RebootedSince(rec) {
 		return false
 	}
-	if s.BCD.SecConfig.Exists {
-		return true
-	}
-	if bs, ok := s.BCD.BootMgr["bootsequence"]; ok && bs.Exists && pointsToSec(bs.Value) {
-		return true
-	}
-	return false
+	bs, ok := s.BCD.BootMgr["bootsequence"]
+	return ok && bs.Exists && pointsToSec(bs.Value)
 }
 
 // secEntryUndo 生成「重建 SecConfig 引导项」的撤销序列。

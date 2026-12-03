@@ -208,7 +208,7 @@ func runItem(it *Item, env *Env) error {
 		if err != nil {
 			return fmt.Errorf("回读 BCD 失败: %w", err)
 		}
-		if !ok || !strings.EqualFold(strings.TrimSpace(got), strings.TrimSpace(val)) {
+		if !ok || !bcdValueMatches(it.Key, it.Name, val, got) {
 			return fmt.Errorf("bcdedit 回读不一致: %s = %q，期望 %q", it.Name, got, val)
 		}
 		return nil
@@ -724,8 +724,12 @@ func VerifyPlan(s *state.State, p *Plan) (bad []string, pending []string) {
 			if want == "" {
 				want = it.Value
 			}
-			if !ok || !strings.EqualFold(strings.TrimSpace(got), strings.TrimSpace(want)) {
-				addBad(it.ID, it.Name+" 不是 "+want)
+			if !ok || !bcdValueMatches(it.Key, it.Name, want, got) {
+				msg := it.Name + " 不是 " + want
+				if strings.EqualFold(it.Key, bcd.SecGUID) && strings.EqualFold(it.Name, "device") {
+					msg += "（实际 " + got + "）"
+				}
+				addBad(it.ID, msg)
 			}
 		case ActBCDDelValue:
 			if got, ok := bcdValue(s, it.Key, it.Name); ok && got != "" {
@@ -757,6 +761,88 @@ func secEntryExists(s *state.State, key string) bool {
 		return s.BCD.SecConfig.Exists
 	}
 	return false
+}
+
+// bcdValueMatches 比较 BCD 回读值。
+// 普通字段必须完全一致；SecConfig 的 device 例外：
+// 挂载 ESP 时写入 partition=X:，卸载 ESP 后同一设备会被 bcdedit 回读为
+// partition=\Device\HarddiskVolumeN（或 \\?\Volume{...}\），这是同一分区的两种表示。
+// 因此盘符与卷设备路径视为等价；但两个不同盘符、两个不同设备路径仍判为不一致，
+// 避免把成功的深度阶段误报为回读失败。
+func bcdValueMatches(entry, name, want, got string) bool {
+	w := strings.TrimSpace(want)
+	g := strings.TrimSpace(got)
+	if strings.EqualFold(w, g) {
+		return true
+	}
+	if !strings.EqualFold(entry, bcd.SecGUID) || !strings.EqualFold(name, "device") {
+		return false
+	}
+	return bcdDeviceMatches(w, g)
+}
+
+// bcdDeviceMatches 判断两个 partition= 设备值是否表示同一分区。
+// 盘符与卷设备路径之间无法在卸载后反查，因此只把「盘符 vs 非盘符设备路径」
+// 视为 bcdedit 的等价显示；两个盘符不同、两个设备路径不同都判为不一致。
+func bcdDeviceMatches(want, got string) bool {
+	w, wok := partitionSuffix(want)
+	g, gok := partitionSuffix(got)
+	if !wok || !gok || w == "" || g == "" {
+		return false
+	}
+	wl, wDrive := bcdDriveSpec(w)
+	gl, gDrive := bcdDriveSpec(g)
+	switch {
+	case wDrive && gDrive:
+		return wl == gl
+	case wDrive:
+		return bcdVolumePath(g)
+	case gDrive:
+		return bcdVolumePath(w)
+	default:
+		return strings.EqualFold(w, g)
+	}
+}
+
+func partitionSuffix(v string) (string, bool) {
+	const prefix = "partition="
+	t := strings.TrimSpace(v)
+	if len(t) < len(prefix) || !strings.EqualFold(t[:len(prefix)], prefix) {
+		return "", false
+	}
+	return strings.TrimSpace(t[len(prefix):]), true
+}
+
+// bcdVolumePath 判断值是否为 bcdedit 的设备路径表示（\Device\... 或 \?\Volume{...}\）。
+// 占位符等非路径值不能参与「盘符 <-> 设备路径」的等价判断。
+func bcdVolumePath(v string) bool {
+	t := strings.TrimSpace(v)
+	return strings.HasPrefix(t, `\`)
+}
+
+// bcdDriveSpec 解析 "X:" 形式的盘符；返回大写字母。
+func bcdDriveSpec(v string) (byte, bool) {
+	t := strings.TrimSpace(v)
+	if len(t) == 0 {
+		return 0, false
+	}
+	c := t[0]
+	if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+		return 0, false
+	}
+	if len(t) == 1 {
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		return c, true
+	}
+	if len(t) == 2 && t[1] == ':' {
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		return c, true
+	}
+	return 0, false
 }
 
 func bcdValue(s *state.State, entry, name string) (string, bool) {

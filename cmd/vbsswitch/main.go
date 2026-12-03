@@ -19,7 +19,7 @@ import (
 	"vbsswitch/internal/winapi"
 )
 
-const appVer = "1.1.0"
+const appVer = "1.1.1"
 
 // 退出码。
 const (

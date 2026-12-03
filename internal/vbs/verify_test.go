@@ -99,6 +99,46 @@ func TestVerifyPlanSecConfigFieldsResolved(t *testing.T) {
 	}
 }
 
+func TestVerifyPlanSecConfigDeviceNormalizedReadback(t *testing.T) {
+	s := newState(0)
+	s.BCD.SecConfig = state.SecEntry{Exists: true, Path: bcd.SecPath,
+		Device: `partition=\Device\HarddiskVolume3`}
+	p := &Plan{Items: []Item{
+		{ID: "bcd.secconfig.device", Action: ActBCDSet, Key: bcd.SecGUID, Name: "device",
+			Value: "partition={{ESP}}:", Resolved: "partition=X:"},
+	}}
+	if bad, _ := VerifyPlan(s, p); len(bad) != 0 {
+		t.Fatalf("卸载 ESP 后 bcdedit 回读为卷设备路径不应误报: %v", bad)
+	}
+
+	// 两个不同盘符也必须判为不一致。
+	s.BCD.SecConfig.Device = "partition=Y:"
+	if bad, _ := VerifyPlan(s, p); len(bad) == 0 {
+		t.Fatalf("盘符不同时必须报失败")
+	}
+}
+
+func TestBCDDeviceMatches(t *testing.T) {
+	cases := []struct {
+		want, got string
+		ok        bool
+	}{
+		{"partition=X:", "partition=x:", true},
+		{"partition=X:", `partition=\Device\HarddiskVolume3`, true},
+		{"partition=X:", `partition=\?\Volume{00000000-0000-0000-0000-000000000000}\`, true},
+		{"partition=X:", "partition=Y:", false},
+		{`partition=\Device\HarddiskVolume3`, "partition=X:", true},
+		{`partition=\Device\HarddiskVolume3`, `partition=\Device\HarddiskVolume4`, false},
+		{"partition=X:", "X:", false},
+		{"device", "partition=X:", false},
+	}
+	for _, c := range cases {
+		if got := bcdDeviceMatches(c.want, c.got); got != c.ok {
+			t.Errorf("bcdDeviceMatches(%q, %q) = %v, want %v", c.want, c.got, got, c.ok)
+		}
+	}
+}
+
 func TestVerifyPlanUnresolvedPlaceholder(t *testing.T) {
 	s := newState(0)
 	s.BCD.SecConfig = state.SecEntry{Exists: true, Path: "p", Device: "partition=X:"}
