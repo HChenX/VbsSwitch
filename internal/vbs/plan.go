@@ -318,6 +318,7 @@ func PlanDisable(s *state.State, rec *state.RunRecord, forceDeep bool) *Plan {
 	}
 
 	p.Deep = true
+	p.note("深度阶段会通过 SecConfig 改写固件中的 VBS/凭据保护持久化策略；该固件状态不在快照内，还原无法恢复")
 	switch {
 	case s.CGLocked() && !s.HVCILocked() && !s.VBSLocked():
 		p.note("检测到 Credential Guard UEFI 锁，执行官方 SecConfig 流程")

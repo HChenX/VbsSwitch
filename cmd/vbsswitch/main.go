@@ -19,7 +19,7 @@ import (
 	"vbsswitch/internal/winapi"
 )
 
-const appVer = "1.1.1"
+const appVer = "1.1.2"
 
 // 退出码。
 const (
@@ -1028,6 +1028,9 @@ func (e *env) doRestore() int {
 		return exitFailure
 	}
 	state.LogState(s, e.log)
+	// 深度阶段会改固件里的 VBS/CG 持久化策略，快照不包含固件状态。
+	// 在改动前记录证据，还原完成后提示这一层无法回退。
+	deepEvidence := s.BCD.SecConfig.Exists || esp.Created || esp.Backup != ""
 	if s.Build != 0 && sn.Host.Build != 0 && s.Build != sn.Host.Build {
 		e.log.Warn("系统 build 与快照不同（快照 %d，当前 %d），还原结果可能与关闭前不完全一致", sn.Host.Build, s.Build)
 	}
@@ -1123,6 +1126,11 @@ func (e *env) doRestore() int {
 	e.log.OK("还原完成")
 	console.Blank()
 	console.Line("  %s", console.C("ok", "已按快照还原，需要重启才会生效。"))
+	if deepEvidence {
+		e.log.Warn("本次还原涉及深度阶段：快照只还原注册表/BCD/ESP，无法恢复 SecConfig 改写的固件 VBS/CG 持久化策略")
+		console.Line("  %s", console.C("warn", "注意：深度阶段可能已改写固件中的 VBS/CG 持久化策略；快照无法恢复该固件状态。"))
+		console.Line("  %s", console.C("dim", "这通常表现为之后普通关闭可直接生效；如需恢复原安全策略，请在 Windows 安全中心/BIOS 重新启用。"))
+	}
 	if len(bad) > 0 {
 		e.log.Warn("还原后回读校验未通过: %v", bad)
 		console.Line("  %s", console.C("warn", "还原后回读校验未达标："))
