@@ -202,22 +202,26 @@ try {
     $fi = Get-Item $out
     Write-Host ("构建成功: {0}  {1:N0} 字节  版本: {2}" -f $fi.FullName, $fi.Length, $gotVer) -ForegroundColor Green
 
-    # 低完整性构建会让产物继承 Low 标签，Windows 会强制以 Low 权限运行。
+    # 工作目录可能带 Low 完整性继承标签，即使管理员构建，新产物也会继承 Low。
+    # 因此无论当前会话完整性如何，都显式尝试把产物标签设为 High。
     $groups = (& whoami /groups) -join [Environment]::NewLine
-    if ($groups -match 'Mandatory Label\\Low') {
-        Write-Host "    警告: 当前构建进程处于 Low 完整性，产物会带 Low 标签，运行时会被 Windows 降权。" -ForegroundColor Yellow
-        $oldEap = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        & icacls $out /setintegritylevel High 2>&1 | Out-Null
-        $icaclsExit = $LASTEXITCODE
-        $ErrorActionPreference = $oldEap
-        if ($icaclsExit -eq 0) {
-            Write-Host "    已将 exe 完整性标签设为 High" -ForegroundColor Yellow
-        } else {
-            Write-Host "    无法自动修正完整性标签。请在普通管理员控制台执行：" -ForegroundColor Yellow
-            Write-Host "      icacls $out /setintegritylevel High" -ForegroundColor Yellow
-            Write-Host "      或从 High 控制台重新构建（产物会继承 High 标签）" -ForegroundColor Yellow
-        }
+    $integrity = "未知"
+    if ($groups -match 'Mandatory Label\\High') { $integrity = "High/以上" }
+    elseif ($groups -match 'Mandatory Label\\Low') { $integrity = "Low" }
+    Write-Host "    当前会话完整性: $integrity"
+
+    $oldEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    & icacls $out /setintegritylevel High 2>&1 | Out-Null
+    $icaclsExit = $LASTEXITCODE
+    $ErrorActionPreference = $oldEap
+    if ($icaclsExit -eq 0) {
+        Write-Host "    已将 exe 完整性标签设为 High" -ForegroundColor Green
+    } else {
+        Write-Host "    警告: 无法设置 exe 的 High 完整性标签（当前会话可能不是管理员/High）。" -ForegroundColor Yellow
+        Write-Host "    请以管理员身份打开 cmd 后重新运行 build.ps1；或在管理员控制台执行：" -ForegroundColor Yellow
+        Write-Host "      icacls $out /setintegritylevel High" -ForegroundColor Yellow
+        Write-Host "    说明: 本目录带 Low 完整性继承标签时，新建产物会继承 Low，必须显式提升。" -ForegroundColor Yellow
     }
 } finally {
     Pop-Location

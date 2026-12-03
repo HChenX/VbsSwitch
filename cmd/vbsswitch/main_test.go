@@ -205,6 +205,15 @@ func TestHasFlag(t *testing.T) {
 	}
 }
 
+func TestIsExplorerParent(t *testing.T) {
+	if !isExplorerParent("explorer.exe") || !isExplorerParent("EXPLORER.EXE") {
+		t.Fatalf("资源管理器应按大小写不敏感识别")
+	}
+	if isExplorerParent("cmd.exe") || isExplorerParent("") || isExplorerParent("powershell.exe") {
+		t.Fatalf("非资源管理器不应触发暂停")
+	}
+}
+
 func TestFlagParsing(t *testing.T) {
 	opts := &options{}
 	fs, showVer := newFlagSet(opts)

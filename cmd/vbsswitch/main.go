@@ -123,6 +123,7 @@ func run() int {
 					emitJSONError("需要以完整提升的管理员令牌运行", priv, "")
 				}
 				fmt.Fprintln(os.Stderr, lowIntegrityAdvice(exe))
+				pauseIfLaunchedFromExplorer()
 				return exitPrivilege
 			}
 			// 父进程也是低完整性：通常是沙箱/受限终端；继续尝试并在失败时给出提示。
@@ -135,6 +136,7 @@ func run() int {
 			}
 			fmt.Fprintf(os.Stderr, "已请求提权，但令牌仍不满足要求（%s）。\n", priv)
 			fmt.Fprintln(os.Stderr, "请从资源管理器右键「以管理员身份运行」，或使用普通管理员控制台。")
+			pauseIfLaunchedFromExplorer()
 			return exitPrivilege
 		case opts.check && opts.jsonOut:
 			basicStop()
@@ -153,10 +155,12 @@ func run() int {
 			if exErr != nil {
 				fmt.Fprintln(os.Stderr, "提权失败:", exErr)
 				fmt.Fprintln(os.Stderr, "请从资源管理器右键「以管理员身份运行」，或使用普通管理员控制台。")
+				pauseIfLaunchedFromExplorer()
 				return exitPrivilege
 			}
 			if code == exitPrivilege {
 				fmt.Fprintln(os.Stderr, "提权后的进程仍不满足权限要求；请从资源管理器右键「以管理员身份运行」。")
+				pauseIfLaunchedFromExplorer()
 			}
 			return code
 		}
@@ -278,6 +282,21 @@ func validateOptions(o *options) error {
 		return errors.New("--json 只能与 --check 一起使用")
 	}
 	return nil
+}
+
+// isExplorerParent 判断当前进程是否由资源管理器（双击）启动。
+func isExplorerParent(name string) bool { return strings.EqualFold(name, "explorer.exe") }
+
+// pauseIfLaunchedFromExplorer 在双击启动且即将退出时等待回车，避免窗口一闪而过。
+func pauseIfLaunchedFromExplorer() {
+	if _, name := winapi.ParentProcess(); !isExplorerParent(name) {
+		return
+	}
+	st, err := os.Stdin.Stat()
+	if err != nil || st.Mode()&os.ModeCharDevice == 0 {
+		return
+	}
+	console.Pause("按回车键退出……")
 }
 
 // acquireInstanceMutex 获取单实例互斥体。返回退出码；exitOK 表示已持有。
