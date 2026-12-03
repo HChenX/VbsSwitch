@@ -1,0 +1,35 @@
+# ---- 构建与运行产物（仅限本地）----
+/dist/
+/logs/
+/snapshots/
+/backup/
+*.exe
+*.log
+
+# ---- 本地工具链（build.ps1 可自动下载重建）----
+/.toolchain/
+
+# ---- 仅本地参考的文档 ----
+/docs/REVIEW-*.md
+
+# ---- 本机凭据与 SSH 私钥（严禁提交）----
+/.keys/
+/.gitkey/
+/.keygen/
+*.pem
+id_rsa*
+id_ed25519*
+
+# ---- Go 本地缓存 ----
+*.test
+*.out
+/go.work
+/go.work.sum
+
+# ---- 编辑器 / 操作系统 ----
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+.DS_Store
