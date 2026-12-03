@@ -3,6 +3,7 @@ package winapi
 import (
 	"syscall"
 	"unicode/utf16"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -24,16 +25,14 @@ const (
 	errorInvalidParam = 87
 )
 
-// DecodeOEM 把子进程输出（控制台程序默认按 OEM 代码页输出）转成 Go 字符串。
-//
-// 顺序：严格 OEM -> 严格 UTF-8 -> 严格 ANSI -> 宽松 OEM/ANSI -> 原样返回。
-// 优先 OEM 是因为 bcdedit、mountvol 等控制台程序按 OEM 代码页输出；
-// UTF-8 仅用于 pwsh 这类原生 UTF-8 输出。全部严格解码失败时，才用替换字符兜底，避免直接返回非法字节。
+// DecodeOEM 解码控制台程序（bcdedit、mountvol）的输出。
+// 顺序：严格 OEM -> 严格 ANSI -> 宽松 OEM -> 宽松 ANSI -> 原样返回。
+// 控制台程序按 OEM 代码页输出，因此不能让 UTF-8 猜测抢先（否则中文会被误解为 GBK 乱码）。
 func DecodeOEM(b []byte) string {
 	if len(b) == 0 {
 		return ""
 	}
-	for _, cp := range []uint32{oemCP(), cpUTF8, acp()} {
+	for _, cp := range []uint32{oemCP(), acp()} {
 		if s, ok := decodeStrict(cp, b); ok {
 			return s
 		}
@@ -45,6 +44,17 @@ func DecodeOEM(b []byte) string {
 		}
 	}
 	return string(b)
+}
+
+// DecodeUTF8 解码声明为 UTF-8 的输出（pwsh）。非法 UTF-8 时回退到 OEM/ANSI，避免直接丢弃内容。
+func DecodeUTF8(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	if utf8.Valid(b) {
+		return string(b)
+	}
+	return DecodeOEM(b)
 }
 
 func oemCP() uint32 {

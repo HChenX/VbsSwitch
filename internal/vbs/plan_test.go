@@ -24,7 +24,7 @@ func newState(status int) *state.State {
 
 func setDword(s *state.State, key, name string, v uint32) {
 	s.Registry = append(s.Registry, state.RegValue{
-		Key: key, Name: name, Exists: true, Type: "REG_DWORD", Dword: &v,
+		Key: key, Name: name, Exists: true, Type: "REG_DWORD", RegType: 4, Dword: &v,
 	})
 }
 
@@ -69,6 +69,8 @@ func item(p *Plan, id string) (Item, bool) {
 	return Item{}, false
 }
 
+func notes(p *Plan) string { return strings.Join(p.Notes, "\n") }
+
 func TestPlanDisableAlreadyOff(t *testing.T) {
 	s := newState(0)
 	setDword(s, state.KeyDeviceGuard, "EnableVirtualizationBasedSecurity", 0)
@@ -93,9 +95,25 @@ func TestPlanDisableNormal(t *testing.T) {
 		t.Fatalf("写入配置的计划必须标记 ModifiesConfig")
 	}
 	for _, it := range p.Items {
+		if it.Action == ActESPMount || it.Action == ActESPUnmount || it.Action == ActESPBackup || it.Action == ActESPCopy {
+			continue
+		}
 		if len(it.Undo) == 0 {
 			t.Fatalf("步骤 %s 缺少撤销项", it.ID)
 		}
+	}
+}
+
+func TestPlanDisableConfiguredNotRunning(t *testing.T) {
+	s := newState(1)
+	setDword(s, state.KeyDeviceGuard, "EnableVirtualizationBasedSecurity", 1)
+	s.BCD.Current["hypervisorlaunchtype"] = state.BCDValue{Exists: true, Value: "off"}
+	p := PlanDisable(s, nil, false)
+	if p.Empty() {
+		t.Fatalf("VBS 已配置未运行时应生成关闭计划")
+	}
+	if !hasID(p, "reg.vbs.off") {
+		t.Fatalf("应关闭 VBS 总开关，实际 %v", ids(p))
 	}
 }
 
@@ -155,6 +173,18 @@ func TestPlanDisablePolicySwitch(t *testing.T) {
 	}
 }
 
+func TestPlanDisablePolicyNotConfiguredSkipped(t *testing.T) {
+	s := newState(2)
+	setDword(s, state.KeyPolicy, "LsaCfgFlags", 3)
+	p := PlanDisable(s, nil, false)
+	if hasID(p, "reg.policy.LsaCfgFlags") {
+		t.Fatalf("未配置(3)不应写入，实际 %v", ids(p))
+	}
+	if !strings.Contains(notes(p), "未配置") {
+		t.Fatalf("应说明跳过了未配置值，实际 notes: %v", p.Notes)
+	}
+}
+
 func TestPlanDisablePolicyDiagnosticIgnored(t *testing.T) {
 	s := newState(2)
 	setDword(s, state.KeyPolicy, "ConfigureSystemGuardLaunch", 1)
@@ -199,7 +229,7 @@ func TestPlanDisableCGLockGoesDeep(t *testing.T) {
 	if !hasID(p, "esp.backup") {
 		t.Fatalf("没有执行记录时应包含备份步骤")
 	}
-	if !strings.Contains(strings.Join(p.Notes, "\n"), "Credential Guard") {
+	if !strings.Contains(notes(p), "Credential Guard") {
 		t.Fatalf("应说明官方 SecConfig 流程，实际 notes: %v", p.Notes)
 	}
 }
@@ -211,7 +241,7 @@ func TestPlanDisableHVCILockWarnsOfficialPath(t *testing.T) {
 	if !p.Deep {
 		t.Fatalf("HVCI UEFI 锁应进入深度阶段")
 	}
-	if !strings.Contains(strings.Join(p.Notes, "\n"), "BIOS") {
+	if !strings.Contains(notes(p), "BIOS") {
 		t.Fatalf("应提示 HVCI UEFI 锁的官方路径是 BIOS，实际 notes: %v", p.Notes)
 	}
 }
@@ -222,6 +252,19 @@ func TestPlanDisablePrevCompletedUpgrades(t *testing.T) {
 		UpdatedAt: time.Now().Add(-365 * 24 * time.Hour).Format(time.RFC3339)}
 	if p := PlanDisable(s, rec, false); !p.Deep {
 		t.Fatalf("上一轮已完成后重启仍运行时应升级到深度阶段，实际 %v", ids(p))
+	}
+}
+
+func TestPlanDisablePrevDeepNote(t *testing.T) {
+	s := newState(2)
+	rec := &state.RunRecord{Completed: true, StageA: true, Deep: true,
+		UpdatedAt: time.Now().Add(-365 * 24 * time.Hour).Format(time.RFC3339)}
+	p := PlanDisable(s, rec, false)
+	if !p.Deep {
+		t.Fatalf("已深度过且仍运行时应再次进入深度阶段")
+	}
+	if !strings.Contains(notes(p), "深度阶段") {
+		t.Fatalf("提示应说明上次已执行深度阶段，实际 notes: %v", p.Notes)
 	}
 }
 
@@ -243,6 +286,56 @@ func TestPlanDisableNoRebootStaysShallow(t *testing.T) {
 	}
 }
 
+func TestPlanDisablePendingDeepKeepsBootSeq(t *testing.T) {
+	s := newState(2)
+	s.BCD.BootMgr["bootsequence"] = state.BCDValue{Exists: true, Value: bcd.SecGUID}
+	s.BCD.SecConfig = state.SecEntry{Exists: true, Description: bcd.SecDescription, Path: bcd.SecPath}
+	rec := &state.RunRecord{Completed: true, StageA: true, Deep: true,
+		UpdatedAt: time.Now().Format(time.RFC3339)}
+	p := PlanDisable(s, rec, false)
+	if hasID(p, "bcd.bootseq.clear") || hasID(p, "bcd.secconfig.delete") {
+		t.Fatalf("待重启确认的深度阶段不应被当作遗留清理，实际 %v", ids(p))
+	}
+	if !strings.Contains(notes(p), "尚未重启") {
+		t.Fatalf("应提示等待重启确认，实际 notes: %v", p.Notes)
+	}
+}
+
+func TestPlanDisablePendingDeepWhenAlreadyOff(t *testing.T) {
+	s := newState(0)
+	setDword(s, state.KeyDeviceGuard, "EnableVirtualizationBasedSecurity", 0)
+	s.BCD.SecConfig = state.SecEntry{Exists: true, Description: bcd.SecDescription, Path: bcd.SecPath}
+	s.BCD.BootMgr["bootsequence"] = state.BCDValue{Exists: true, Value: bcd.SecGUID}
+	rec := &state.RunRecord{Completed: true, StageA: true, Deep: true,
+		UpdatedAt: time.Now().Format(time.RFC3339)}
+	p := PlanDisable(s, rec, false)
+	if hasID(p, "bcd.bootseq.clear") || hasID(p, "bcd.secconfig.delete") {
+		t.Fatalf("已配置待重启的深度阶段不应被清理，实际 %v", ids(p))
+	}
+	if !strings.Contains(notes(p), "尚未重启") {
+		t.Fatalf("应提示先重启，实际 notes: %v", p.Notes)
+	}
+}
+
+func TestPlanDisableCleanupOnlyNotModifiesConfig(t *testing.T) {
+	s := newState(0)
+	setDword(s, state.KeyDeviceGuard, "EnableVirtualizationBasedSecurity", 0)
+	s.Firmware = "BIOS"
+	s.BCD.Current["hypervisorlaunchtype"] = state.BCDValue{Exists: true, Value: "off"}
+	s.BCD.SecConfig = state.SecEntry{Exists: true, Description: bcd.SecDescription, Path: bcd.SecPath}
+	s.BCD.BootMgr["bootsequence"] = state.BCDValue{Exists: true, Value: bcd.SecGUID}
+	p := PlanDisable(s, nil, true)
+	if len(p.Items) == 0 {
+		t.Fatalf("应清理遗留项")
+	}
+	if p.ModifiesConfig {
+		t.Fatalf("仅清理遗留项不应标记为修改配置（会错误创建基线）")
+	}
+	if p.Deep {
+		t.Fatalf("非 UEFI 不应进入深度阶段")
+	}
+}
+
 func TestPlanDisableForceDeep(t *testing.T) {
 	s := newState(2)
 	if p := PlanDisable(s, nil, true); !p.Deep {
@@ -258,8 +351,19 @@ func TestPlanDisableNonUEFI(t *testing.T) {
 	if p.Deep {
 		t.Fatalf("非 UEFI 不应进入深度阶段")
 	}
-	if !strings.Contains(strings.Join(p.Notes, "\n"), "BIOS") {
+	if !strings.Contains(notes(p), "BIOS") {
 		t.Fatalf("非 UEFI 时应给出 BIOS 提示")
+	}
+}
+
+func TestPlanDisableNonUEFICleansLegacy(t *testing.T) {
+	s := newState(2)
+	s.Firmware = "BIOS"
+	s.BCD.BootMgr["bootsequence"] = state.BCDValue{Exists: true, Value: bcd.SecGUID}
+	s.BCD.SecConfig = state.SecEntry{Exists: true, Description: bcd.SecDescription, Path: bcd.SecPath}
+	p := PlanDisable(s, nil, true)
+	if !hasID(p, "bcd.bootseq.clear") || !hasID(p, "bcd.secconfig.delete") {
+		t.Fatalf("非 UEFI 深阶段分支也应清理遗留项，实际 %v", ids(p))
 	}
 }
 
@@ -281,8 +385,8 @@ func TestPlanDisableCleansStaleSecEntry(t *testing.T) {
 	s.BCD.SecConfig = state.SecEntry{Exists: true, Description: bcd.SecDescription, Path: bcd.SecPath}
 	s.BCD.BootMgr["bootsequence"] = state.BCDValue{Exists: true, Value: bcd.SecGUID}
 	p := PlanDisable(s, nil, false)
-	if ids := ids(p); len(ids) != 2 || ids[0] != "bcd.bootseq.clear" || ids[1] != "bcd.secconfig.delete" {
-		t.Fatalf("应先生效清 bootsequence、再删除条目，实际 %v", ids)
+	if got := ids(p); len(got) != 2 || got[0] != "bcd.bootseq.clear" || got[1] != "bcd.secconfig.delete" {
+		t.Fatalf("应先清除 bootsequence、再删除条目，实际 %v", got)
 	}
 	for _, it := range p.Items {
 		if len(it.Undo) == 0 {
@@ -302,8 +406,28 @@ func TestPlanDisableESPStateFromRecord(t *testing.T) {
 	if !p.ESP.Known || !p.ESP.Created {
 		t.Fatalf("应从执行记录恢复 ESP 原始状态，实际 %+v", p.ESP)
 	}
-	if hasID(p, "esp.backup") {
-		t.Fatalf("已有原始状态记录时不应重复备份")
+	if !hasID(p, "esp.backup") {
+		t.Fatalf("深度阶段应保留备份步骤（执行器按记录决定是否跳过）")
+	}
+	if !p.ESP.Known || !p.ESP.Created {
+		t.Fatalf("ESP 原始状态应来自记录: %+v", p.ESP)
+	}
+}
+
+func TestPlanDisableDeepSkipsSatisfiedFields(t *testing.T) {
+	s := newState(2)
+	setDword(s, state.KeyDeviceGuard, "Locked", 1)
+	s.BCD.SecConfig = state.SecEntry{
+		Exists: true, Description: bcd.SecDescription, Path: bcd.SecPath,
+		Device: "partition=Q:", LoadOptions: bcd.SecLoadOptions,
+	}
+	s.BCD.BootMgr["bootsequence"] = state.BCDValue{Exists: true, Value: bcd.SecGUID}
+	p := PlanDisable(s, nil, false)
+	if hasID(p, "bcd.secconfig.path") || hasID(p, "bcd.secconfig.loadoptions") || hasID(p, "bcd.bootseq.set") {
+		t.Fatalf("已满足的字段/bootsequence 不应重复写入，实际 %v", ids(p))
+	}
+	if !hasID(p, "bcd.secconfig.device") {
+		t.Fatalf("device 需要使用当次 ESP 盘符，应始终设置")
 	}
 }
 
@@ -318,8 +442,8 @@ func TestPlanRestoreDeletesNewValue(t *testing.T) {
 	if !ok {
 		t.Fatalf("快照不存在该值时应删除，实际 %v", ids(p))
 	}
-	if len(it.Undo) != 1 || it.Undo[0].Value != "0" {
-		t.Fatalf("删除的撤销项应恢复当前值 0，实际 %+v", it.Undo)
+	if len(it.Undo) != 1 || it.Undo[0].Action != ActRegWrite || it.Undo[0].Reg == nil || it.Undo[0].Reg.DwordOr(0) != 0 {
+		t.Fatalf("删除的撤销项应按原类型写回当前值，实际 %+v", it.Undo)
 	}
 }
 
@@ -329,11 +453,27 @@ func TestPlanRestoreRestoresOriginalValue(t *testing.T) {
 	one := uint32(1)
 	sn := baseSnapshot()
 	sn.Registry = []state.RegValue{{Key: state.KeyDeviceGuard,
-		Name: "EnableVirtualizationBasedSecurity", Exists: true, Dword: &one}}
+		Name: "EnableVirtualizationBasedSecurity", Exists: true, RegType: 4, Dword: &one}}
 	p := PlanRestore(s, sn, ESPPlan{})
 	it, ok := item(p, "restore.reg.DeviceGuard.EnableVirtualizationBasedSecurity")
-	if !ok || it.Value != "1" {
+	if !ok || it.Action != ActRegWrite || it.Reg == nil || it.Reg.DwordOr(0) != 1 {
 		t.Fatalf("应把值写回 1，实际 %v", ids(p))
+	}
+}
+
+func TestPlanRestoreStringValueUndo(t *testing.T) {
+	s := newState(0)
+	str := "enabled-by-policy"
+	s.Registry = append(s.Registry, state.RegValue{Key: state.KeyDeviceGuard,
+		Name: "EnableVirtualizationBasedSecurity", Exists: true, Type: "REG_SZ", Str: &str})
+	one := uint32(1)
+	sn := baseSnapshot()
+	sn.Registry = []state.RegValue{{Key: state.KeyDeviceGuard,
+		Name: "EnableVirtualizationBasedSecurity", Exists: true, RegType: 4, Dword: &one}}
+	p := PlanRestore(s, sn, ESPPlan{})
+	it, ok := item(p, "restore.reg.DeviceGuard.EnableVirtualizationBasedSecurity")
+	if !ok || len(it.Undo) != 1 || it.Undo[0].Reg == nil || it.Undo[0].Reg.StrOr("") != str {
+		t.Fatalf("非 DWORD 当前值的撤销项应保存原始字符串，实际 %v", ids(p))
 	}
 }
 
@@ -344,7 +484,7 @@ func TestPlanRestoreIdempotent(t *testing.T) {
 	zero := uint32(0)
 	sn := baseSnapshot()
 	sn.Registry = []state.RegValue{{Key: state.KeyDeviceGuard,
-		Name: "EnableVirtualizationBasedSecurity", Exists: true, Dword: &zero}}
+		Name: "EnableVirtualizationBasedSecurity", Exists: true, RegType: 4, Dword: &zero}}
 	sn.BCD.Current["hypervisorlaunchtype"] = state.BCDValue{Exists: true, Value: "off"}
 	if p := PlanRestore(s, sn, ESPPlan{}); !p.Empty() {
 		t.Fatalf("状态与快照一致时应为空计划，实际 %v", ids(p))
@@ -375,18 +515,73 @@ func TestPlanRestoreRecreateBeforeBootseq(t *testing.T) {
 	sn.BCD.BootMgr["bootsequence"] = state.BCDValue{Exists: true, Value: bcd.SecGUID}
 	p := PlanRestore(s, sn, ESPPlan{})
 	got := ids(p)
-	idxCreate, idxBoot := -1, -1
+	idxMount, idxCreate, idxBoot, idxUnmount := -1, -1, -1, -1
 	for i, id := range got {
 		switch id {
+		case "restore.esp.mount":
+			idxMount = i
 		case "restore.secconfig.create":
 			idxCreate = i
 		case "restore.bcd.bootsequence":
 			idxBoot = i
+		case "restore.esp.unmount":
+			idxUnmount = i
 		}
 	}
-	if idxCreate < 0 || idxBoot < 0 || idxCreate > idxBoot {
-		t.Fatalf("必须先重建条目再写 bootsequence，实际 %v", got)
+	if idxMount < 0 || idxCreate < 0 || idxBoot < 0 || idxUnmount < 0 {
+		t.Fatalf("缺少关键步骤，实际 %v", got)
 	}
+	if !(idxMount < idxCreate && idxCreate < idxBoot && idxBoot < idxUnmount) {
+		t.Fatalf("顺序应为 挂载 -> 建条目 -> bootsequence -> 卸载，实际 %v", got)
+	}
+}
+
+func TestPlanRestoreDeviceUsesCurrentESP(t *testing.T) {
+	s := newState(0)
+	s.BCD.SecConfig = state.SecEntry{Exists: true, Description: bcd.SecDescription,
+		Path: bcd.SecPath, Device: "partition=Y:", LoadOptions: bcd.SecLoadOptions}
+	sn := baseSnapshot()
+	sn.BCD.SecConfig = state.SecEntry{Exists: true, Description: bcd.SecDescription,
+		Path: bcd.SecPath, Device: "partition=Z:", LoadOptions: bcd.SecLoadOptions}
+	p := PlanRestore(s, sn, ESPPlan{})
+	it, ok := item(p, "restore.secconfig.device")
+	if !ok {
+		t.Fatalf("应还原 device 字段，实际 %v", ids(p))
+	}
+	if it.Value != "partition={{ESP}}:" {
+		t.Fatalf("device 应使用当次 ESP 盘符占位符，实际 %q", it.Value)
+	}
+	if len(it.Undo) != 1 || it.Undo[0].Value != "partition={{ESP}}:" {
+		t.Fatalf("device 撤销项也应使用占位符，实际 %+v", it.Undo)
+	}
+	idxMount, idxDevice := -1, -1
+	for i, id := range ids(p) {
+		if id == "restore.esp.mount" {
+			idxMount = i
+		}
+		if id == "restore.secconfig.device" {
+			idxDevice = i
+		}
+	}
+	if idxMount < 0 || idxDevice < 0 || idxMount > idxDevice {
+		t.Fatalf("必须先挂载 ESP 再写 device，实际 %v", ids(p))
+	}
+}
+
+func TestPlanRestoreDeletesAbsentField(t *testing.T) {
+	s := newState(0)
+	s.BCD.SecConfig = state.SecEntry{Exists: true, Description: bcd.SecDescription,
+		Path: bcd.SecPath, Device: "partition=Y:", LoadOptions: bcd.SecLoadOptions}
+	sn := baseSnapshot()
+	no := false
+	sn.BCD.SecConfig = state.SecEntry{Exists: true, Description: bcd.SecDescription,
+		Path: bcd.SecPath, Device: "", DeviceSet: &no, LoadOptions: bcd.SecLoadOptions}
+	p := PlanRestore(s, sn, ESPPlan{})
+	it, ok := item(p, "restore.secconfig.device")
+	if !ok || it.Action != ActBCDDelValue {
+		t.Fatalf("快照中不存在的字段应删除，实际 %v", ids(p))
+	}
+	_ = it
 }
 
 func TestPlanRestoreDanglingSnapshotBootseq(t *testing.T) {
@@ -399,7 +594,7 @@ func TestPlanRestoreDanglingSnapshotBootseq(t *testing.T) {
 			t.Fatalf("快照自身悬空时不应把 bootsequence 写回")
 		}
 	}
-	if !strings.Contains(strings.Join(p.Notes, "\n"), "悬空") {
+	if !strings.Contains(notes(p), "悬空") {
 		t.Fatalf("应说明快照中的 bootsequence 悬空，实际 notes: %v", p.Notes)
 	}
 }
@@ -411,8 +606,8 @@ func TestPlanRestoreIgnoresDiagnosticTargets(t *testing.T) {
 	sn := baseSnapshot()
 	one := uint32(1)
 	sn.Registry = []state.RegValue{
-		{Key: state.KeyDeviceGuard, Name: "Locked", Exists: true, Dword: &one},
-		{Key: state.KeyPolicy, Name: "ConfigureSystemGuardLaunch", Exists: true, Dword: &one},
+		{Key: state.KeyDeviceGuard, Name: "Locked", Exists: true, RegType: 4, Dword: &one},
+		{Key: state.KeyPolicy, Name: "ConfigureSystemGuardLaunch", Exists: true, RegType: 4, Dword: &one},
 	}
 	if p := PlanRestore(s, sn, ESPPlan{}); !p.Empty() {
 		t.Fatalf("只读诊断值不参与还原，实际 %v", ids(p))
@@ -431,6 +626,9 @@ func TestPlanRestoreESP(t *testing.T) {
 	if !ok || it.Value == "" {
 		t.Fatalf("有备份时应从备份还原，实际 %v", ids(p2))
 	}
+	if got2 := ids(p2); got2[0] != "restore.esp.mount" || got2[len(got2)-1] != "restore.esp.unmount" {
+		t.Fatalf("ESP 操作应包在挂载/卸载之间，实际 %v", got2)
+	}
 }
 
 func TestPlanRestoreSecConfigFieldDiff(t *testing.T) {
@@ -442,11 +640,12 @@ func TestPlanRestoreSecConfigFieldDiff(t *testing.T) {
 		Path: bcd.SecPath, Device: "partition=Y:", LoadOptions: "DISABLE-LSA-ISO"}
 	p := PlanRestore(s, sn, ESPPlan{})
 	it, ok := item(p, "restore.secconfig.device")
-	if !ok || it.Value != "partition=Y:" {
+	if !ok || it.Value != "partition={{ESP}}:" {
 		t.Fatalf("两边都存在时应还原字段差异，实际 %v", ids(p))
 	}
-	if len(it.Undo) != 1 || it.Undo[0].Value != "partition=X:" {
-		t.Fatalf("字段还原应带撤销项，实际 %+v", it.Undo)
+	lo, ok := item(p, "restore.secconfig.loadoptions")
+	if !ok || lo.Value != "DISABLE-LSA-ISO" {
+		t.Fatalf("loadoptions 差异应还原，实际 %v", ids(p))
 	}
 }
 
@@ -458,8 +657,8 @@ func TestPlanRestoreUniqueIDs(t *testing.T) {
 	one := uint32(1)
 	sn := baseSnapshot()
 	sn.Registry = []state.RegValue{
-		{Key: state.KeyDeviceGuard, Name: "EnableVirtualizationBasedSecurity", Exists: true, Dword: &one},
-		{Key: state.KeyPolicy, Name: "EnableVirtualizationBasedSecurity", Exists: true, Dword: &one},
+		{Key: state.KeyDeviceGuard, Name: "EnableVirtualizationBasedSecurity", Exists: true, RegType: 4, Dword: &one},
+		{Key: state.KeyPolicy, Name: "EnableVirtualizationBasedSecurity", Exists: true, RegType: 4, Dword: &one},
 	}
 	p := PlanRestore(s, sn, ESPPlan{})
 	seen := map[string]bool{}
@@ -475,7 +674,7 @@ func TestPlanRestoreNonUEFINote(t *testing.T) {
 	s := newState(0)
 	s.Firmware = "BIOS"
 	p := PlanRestore(s, baseSnapshot(), ESPPlan{Created: true})
-	if !strings.Contains(strings.Join(p.Notes, "\n"), "不是 UEFI") {
+	if !strings.Contains(notes(p), "不是 UEFI") {
 		t.Fatalf("非 UEFI 时应提示无法处理 ESP，实际 notes: %v", p.Notes)
 	}
 }

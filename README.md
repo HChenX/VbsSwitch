@@ -1,53 +1,47 @@
 # VbsSwitch
 
-关闭 / 还原 Windows 的 VBS（基于虚拟化的安全）与内存完整性（HVCI）。纯命令行，按真实状态做最小改动，基于快照还原。凭据保护（Credential Guard）依赖 VBS，关闭 VBS 时会一并处理。
+关闭 / 还原 Windows 的 VBS（基于虚拟化的安全性）、内存完整性（HVCI）与凭据保护（Credential Guard）。按当前状态计算最小改动，关闭前写基线快照，可据此还原。凭据保护依赖 VBS，关闭 VBS 时会一并处理。
 
 设计与官方依据见 [docs/DESIGN.md](docs/DESIGN.md)。
 
-> 会修改注册表与启动配置（BCD）；UEFI 锁场景还会写 EFI 系统分区并安排一次固件确认。执行前请创建系统还原点。
+> 会修改注册表与启动配置（BCD）；UEFI 锁场景还会写 EFI 系统分区（ESP）并安排一次固件确认。执行前请创建系统还原点。
 
 ## 它改什么
 
-**常规阶段**（只对需要处理的项写入）：
+**常规阶段**只写入需要处理的项（完整条件见 [DESIGN §3](docs/DESIGN.md)）：
 
 | 目标 | 动作 |
 |---|---|
-| 策略键 `SOFTWARE\Policies\Microsoft\Windows\DeviceGuard` 的 `EnableVirtualizationBasedSecurity` / `HypervisorEnforcedCodeIntegrity` / `LsaCfgFlags` | 值存在且非 0 时写 0 |
-| `DeviceGuard\EnableVirtualizationBasedSecurity` | 写 0 |
-| `Scenarios\HypervisorEnforcedCodeIntegrity\Enabled` | 内存完整性启用时写 0 |
-| `Control\Lsa\LsaCfgFlags` | 凭据保护启用时写 0（官方要求显式 0，不能删除） |
-| `Scenarios\CredentialGuard\Enabled` | 仅当该未文档化场景键已开启时写 0（补充措施） |
-| BCD `{current}` `hypervisorlaunchtype` | 设为 off |
-| BCD `{current}` `vsmlaunchtype` | 原本存在且非 off 时设为 off |
-| 遗留 SecConfig 引导项 / 悬空 bootsequence | 清理 |
+| 策略键 `SOFTWARE\Policies\Microsoft\Windows\DeviceGuard` | 值为启用时写 0；0 与未配置值保持不动 |
+| `DeviceGuard` 本地开关、内存完整性/凭据保护场景键 | 需要关闭时写 0 |
+| BCD `{current}` `hypervisorlaunchtype` / `vsmlaunchtype` | 需要时设为 off |
+| 遗留 SecConfig 引导项 / 悬空 bootsequence | 清理；上一轮深度阶段待重启确认时保留 |
 
-**深度阶段**（检测到 UEFI 锁、上一轮完成后重启 VBS 仍在运行、或指定 `--deep` 时）：
+**深度阶段**在检测到 UEFI 锁、上一轮常规/深度阶段完成后重启仍运行（自动重试）、或指定 `--deep` 时执行；上一轮深度阶段已完成但尚未重启确认时保留引导项。ESP 挂载到空闲盘符，命令中的盘符取当次挂载结果：
 
 ```
 mountvol <空闲盘符>: /s
-（ESP 上已有 SecConfig.efi 时先备份到 backup\）
+（先备份 ESP 上已有的 SecConfig.efi；执行记录里有可用备份时跳过）
 copy %SystemRoot%\System32\SecConfig.efi <盘符>:\EFI\Microsoft\Boot\SecConfig.efi
 bcdedit /create {0cb3b571-2f2e-4343-a879-d86a476d7215} /d "DebugTool" /application osloader   （仅当不存在）
-bcdedit /set {0cb3b571-2f2e-4343-a879-d86a476d7215} path "\EFI\Microsoft\Boot\SecConfig.efi"
+bcdedit /set {0cb3b571-2f2e-4343-a879-d86a476d7215} path "\EFI\Microsoft\Boot\SecConfig.efi"    （值已有且一致时跳过）
 bcdedit /set {0cb3b571-2f2e-4343-a879-d86a476d7215} device partition=<盘符>:
-bcdedit /set {0cb3b571-2f2e-4343-a879-d86a476d7215} loadoptions DISABLE-LSA-ISO,DISABLE-VBS
-bcdedit /set {bootmgr} bootsequence {0cb3b571-...}
+bcdedit /set {0cb3b571-2f2e-4343-a879-d86a476d7215} loadoptions DISABLE-LSA-ISO,DISABLE-VBS   （值已有且一致时跳过）
+bcdedit /set {bootmgr} bootsequence {0cb3b571-2f2e-4343-a879-d86a476d7215}   （已是该值则跳过）
 mountvol <盘符>: /d
 ```
 
-顺序固定：先复制文件、最后写 bootsequence；任一步失败会回滚已完成的步骤并卸载盘符。
+顺序固定：先复制文件、最后写 bootsequence；任一步失败会回滚已完成的步骤并卸载盘符。ESP 上的文件与系统文件一致时不重复复制。
 
-**官方依据范围**：上述流程、GUID、`DebugTool`、`DISABLE-LSA-ISO` 有 Microsoft 官方文档，但官方只将其用于 Credential Guard 的 UEFI 锁。内存完整性/VBS 的 UEFI 锁，官方建议进入 UEFI BIOS 关闭 Secure Boot 后处理；本工具的深度阶段对这类锁属于尽力尝试，可能无效。`DISABLE-VBS` 仅见社区实践。
+**官方依据范围**：SecConfig 流程、固定 GUID、`DebugTool`、`DISABLE-LSA-ISO` 有 Microsoft 官方文档，官方只将其用于凭据保护的 UEFI 锁。内存完整性的 UEFI 锁，官方建议进入 UEFI BIOS 关闭 Secure Boot；VBS 根锁没有官方关闭路径。因此深度阶段对内存完整性/VBS 的 UEFI 锁属于尽力尝试，可能无效。`DISABLE-VBS` 仅见社区实践。官方示例的执行顺序是 path → bootsequence → loadoptions → device；本工具为避免 bootsequence 指向半成品，调整为先写字段、最后写 bootsequence，写入的 BCD 值相同。
 
 **不做的事**：不关闭 Windows 可选功能，不改 Secure Boot / TPM / BitLocker，不自动重启，不自动退出（交互菜单模式）。
 
-**副作用**：`hypervisorlaunchtype=off` 会让 Hyper-V / WSL2 / Docker / Windows 沙盒一起不可用，可用还原恢复。
+**副作用**：`hypervisorlaunchtype=off` 会让 Hyper-V / WSL2 / Windows 沙盒及依赖 Hyper-V 的第三方软件不可用，可用还原恢复。
 
 ## 使用方法
 
-1. 右键 `dist\VbsSwitch.exe` 选择「以管理员身份运行」（未提权会自动请求提升）。程序要求**完整提升的管理员令牌**（完整性级别 High）；在沙箱/低完整性终端中运行会被 Windows 拒绝访问启动配置。
-
-   **构建产物的完整性标签**：由低完整性进程/沙箱终端构建出的 exe 会带 Low 完整性标签，Windows 按「令牌与文件标签取较低者」确定进程完整性，因此即使从管理员窗口启动也会被降为 Low，导致无法访问 BCD。请用普通管理员控制台重新构建（新产物继承 High 标签），或在 High 控制台把 exe 复制成新文件后运行；也可尝试 `icacls "<exe路径>" /setintegritylevel High`。不要设为 Medium：进程上限会被压到 Medium。
+1. 以管理员身份运行 `dist\VbsSwitch.exe`（未提权会自动请求提升）。程序需要完整提升的令牌（完整性级别 High）。由低完整性进程/沙箱构建出的 exe 会带 Low 完整性标签，Windows 按“令牌与文件标签取较低者”确定进程完整性，此时即使用管理员窗口启动也会被降为 Low，无法访问启动配置：请在普通管理员控制台重新构建或复制出新的 exe，或执行 `icacls "<exe>" /setintegritylevel High`（不要设为 Medium）。
 2. 菜单：
 
 ```
@@ -56,9 +50,8 @@ mountvol <盘符>: /d
 3) 退出
 ```
 
-3. 选择 1 会先打印计划，确认后自动写基线快照再执行；完成后需要手动重启。
-4. 重启后再运行一次工具确认状态（同时清理遗留的 SecConfig 引导项）。
-5. 需要恢复时选择 2，按快照还原后再重启。
+3. 关闭流程：选择 1 → 打印计划 → 确认 → 写基线快照 → 执行 → 提示重启。重启后再运行一次工具，确认状态并清理遗留的 SecConfig 引导项。
+4. 还原流程：选择 2 → 确认 → 写还原前快照 → 执行 → 提示重启。还原后需要重启生效。
 
 ### 命令行参数
 
@@ -66,54 +59,57 @@ mountvol <盘符>: /d
 |---|---|
 | `--check` | 只读取并打印当前状态 |
 | `--check --json` | 以 JSON 输出状态（需要管理员权限） |
+| `--json` | 只能与 `--check` 一起使用；其它组合以退出码 2 结束 |
 | `--dry-run` | 只打印计划，不执行任何改动 |
 | `--dry-run --deep` | 打印包含深度阶段的计划 |
-| `--deep` | 强制执行深度阶段 |
+| `--deep` | 强制启用深度阶段（需与关闭动作一起使用：菜单 1 或 `--yes`） |
 | `--restore` | 按最新关闭前快照还原（配合 `--yes` 可无人值守） |
-| `--restore-from <文件>` | 指定快照还原（单独使用即执行还原） |
+| `--restore-from <文件>` | 指定快照还原（仍需确认；加 `--yes` 可无人值守） |
 | `--yes` | 跳过确认；不带其它动作参数时直接执行关闭 |
 | `--log <文件>` | 指定日志路径 |
-| `--diag` | 输出令牌与 bcdedit 诊断信息（排障用，不修改系统） |
+| `--diag` | 输出令牌与 bcdedit 诊断信息（只读；bcdedit 读取失败时退出码为 1） |
 | `--version` | 打印版本 |
 
-非交互场景使用 `--check` / `--dry-run` / `--yes` / `--restore --yes`；只写 `--restore` 会因无法确认而取消。
+不支持位置参数；传入多余参数时打印用法并以退出码 2 结束。非交互场景使用 `--check` / `--dry-run` / `--yes` / `--restore --yes`。
 
 ### 退出码
 
 | 退出码 | 含义 |
 |---|---|
 | 0 | 成功 |
-| 1 | 执行失败、状态采集失败，或回读校验未通过 |
-| 2 | 参数 / 输入错误（快照不可用、stdin 已关闭等） |
-| 3 | 权限不足、提权失败，或当前会话为低完整性/受限终端 |
+| 1 | 执行失败、状态采集失败、回读校验未通过，或用户取消确认 |
+| 2 | 参数或输入错误、所需快照或执行记录不可用、菜单 stdin 已关闭等 |
+| 3 | 权限不足或提权失败（含 High 父进程 + Low 文件标签的场景） |
 | 4 | 已有另一个实例在运行 |
-| 130 | 被 Ctrl+C 中断（已卸载 ESP 并记录中断状态） |
+| 130 | 被 Ctrl+C 中断 |
 
 ## 日志、快照与状态文件
 
 程序目录下生成：
 
-- `logs\vbs-YYYYMMDD-HHmmss.log`：每次运行一份（同秒重名时追加序号），UTF-8 带 BOM，记录状态、计划、命令和错误；外部命令的原始输出不写入日志。
-- `snapshots\snapshot-<时间>-pre-disable.json`：关闭前基线快照，还原的依据。基线只在首次关闭时创建，直到还原成功前不会被后续关闭覆盖。
+- `logs\vbs-YYYYMMDD-HHmmss.log`：除 `--version` / `--diag` / 参数错误外的运行会生成（`--check` / `--dry-run` 也生成）；权限与单实例检查失败发生在创建日志之前，不会生成日志。UTF-8 带 BOM，记录运行头、执行步骤与命令、错误；`--check` / `--dry-run` 还会记录采集到的状态，`--check --json` 与菜单首次展示不写状态。错误信息可能包含外部命令的 stderr 摘要。
+- `snapshots\snapshot-<时间>-pre-disable.json`：关闭前基线快照，默认还原依据。基线只在首次关闭时创建，直到还原成功前不会被后续关闭覆盖。
 - `snapshots\snapshot-<时间>-pre-restore.json`：还原前状态，可用 `--restore-from` 指定它回退本次还原。
-- `runrecord.json`：执行进度、ESP 原始状态、是否需要升级深度阶段。
+- `runrecord.json`：执行进度、ESP 原始状态、是否需要升级深度阶段。记录损坏或不可读时，修改系统的操作与 `--dry-run` 会中止（退出码 2），不会把它当作“没有记录”继续；`--check` 仍可查看状态，错误会写入日志。
 - `backup\`：ESP 上原有 SecConfig.efi 的备份。
 
-运行约束：同一时间只允许一个实例执行操作；Ctrl+C 会卸载 ESP 并记录中断状态，下次启动会清理残留挂载。
+运行约束：
+
+- 同一时间只允许一个实例执行会修改系统的操作；只读命令不占用该互斥体。
+- Ctrl+C 会尽力恢复控制台并以 130 退出；执行阶段中断时会卸载 ESP 并落盘执行记录。
+- 启动时清理上次中断留下的临时文件；非只读模式会卸载上次残留的 ESP 挂载（先校验盘符格式与卷类型），只读模式只提示。
+- 日志、快照与执行记录位于程序目录，请把程序放在管理员可控制、非低权限用户可写的目录。
 
 ## 还原语义
 
-- 默认使用最新一份关闭前快照；没有快照时拒绝还原。
-- 按「当前状态 → 快照」逐项求差，只处理工具可能写过的注册表值。
-- `exists:false` 表示关闭前没有该值：还原时删除该值，而不是写默认值。
-- 还原步骤带撤销项，失败时自动逆序回滚已完成步骤；先清 bootsequence 再删除引导项。
-- 还原前写 `pre-restore` 快照；还原成功后复位执行记录，下一次关闭创建新基线。
-- ESP 文件：关闭前不存在的删除；有备份的从 `backup\` 还原；备份不在程序目录 `backup\` 下时拒绝还原。
-- 还原后需要重启生效。
+- 默认以最新关闭前快照为还原目标；找不到快照或最新快照损坏时拒绝还原。
+- 只处理工具可能写过的注册表值；`exists:false` 表示删除，注册表按原类型/原数据写回。
+- 还原前写 `pre-restore` 快照，写失败会中止；还原成功后复位执行记录，下一次关闭创建新基线。
+- 还原顺序、撤销/回滚、ESP 文件规则与 SecConfig device 字段的处理见 [DESIGN §7](docs/DESIGN.md)。
 
 ## 构建
 
-需要 Windows 与 PowerShell 5.1+。未安装可用的 Go 时，脚本会下载官方工具链到 `.toolchain\`（仅解压，不修改系统环境），默认按官方 SHA256 校验。
+需要 Windows 与 PowerShell 5.1+。未安装指定版本 Go 时，脚本会下载官方工具链到 `.toolchain\`（仅解压，不修改系统环境），并按官方 SHA256 校验。构建使用固定的 Go 版本与 `-trimpath -buildvcs=false`，同环境产物可复现。
 
 ```
 powershell -ExecutionPolicy Bypass -File .\build.ps1          # 构建
@@ -123,17 +119,18 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test    # 构建 + go vet 
 - `-SkipHashCheck`：跳过官方 SHA256 校验，仅在无法访问官方清单时使用。
 - 下载镜像顺序：go.dev、golang.google.cn、mirrors.aliyun.com、dl.google.com。
 - 产物：`dist\VbsSwitch.exe`（单文件，无运行时依赖）。
+- 若 `dist\` 中已有带 High 完整性标签的旧产物，低完整性会话无法覆盖；脚本会提示改在普通管理员控制台重新构建。
 
 ## 目录
 
 ```
-build.ps1              构建脚本（自动获取并校验 Go 工具链）
+build.ps1              构建脚本（获取并校验 Go 工具链）
 go.mod                 module vbsswitch（零第三方依赖）
-cmd/vbsswitch/         入口、参数、菜单
-internal/winapi/       注册表 / 提权 / 控制台 / 子进程 / 代码页 / 互斥体
+cmd/vbsswitch/         入口、参数、菜单、中断与退出码
+internal/winapi/       注册表 / 提权 / 控制台 / 子进程 / 代码页 / 互斥体 / 卷信息
 internal/bcd/          bcdedit 封装与解析
-internal/state/        状态采集、快照与执行记录
-internal/vbs/          计划（纯函数）、执行（含回滚）、ESP 操作
+internal/state/        状态采集、快照、执行记录、注册表值编解码
+internal/vbs/          计划（纯函数）、执行（含回滚）、ESP 操作、回读校验
 internal/console/      控制台输出与交互
 internal/logx/         日志
 docs/DESIGN.md         设计与官方依据
@@ -141,21 +138,19 @@ docs/DESIGN.md         设计与官方依据
 
 ## 已知限制
 
-- 仅支持 x64 Windows 10 1809+ / Windows 11。
-- `hypervisorlaunchtype=off` 会让 Hyper-V / WSL2 / Docker / Windows 沙盒不可用，这是关闭 VBS 的代价。
-- UEFI 锁：Credential Guard 有官方 SecConfig 流程；内存完整性/VBS 的 UEFI 锁通常需要进入 UEFI BIOS 关闭 Secure Boot。
-- `Scenarios\CredentialGuard\Enabled` 是未文档化的场景键，只作为补充检测/关闭；官方禁用 Credential Guard 的依据是 `LsaCfgFlags=0`。
-- Credential Guard 在 Windows 11 22H2+/Server 2025 可能默认启用；检测到启用时工具会显式写 `LsaCfgFlags=0`。
-- 内存完整性被 WDAC/App Control 策略或默认启用钉住时，写 0 后重启仍可能被拉回，工具会报回读校验未通过。
-- 基线快照固定为首次关闭前的状态，直到还原成功；期间手工修改的系统设置在还原时也会一并回退。
-- 用 `--restore-from` 指定旧快照时，如果执行记录已指向其他快照，ESP 原始状态不可用，工具不会处理 ESP 文件。
-- 程序目录中的 runrecord、快照与 backup 会被管理员权限进程使用；请把程序放在管理员可控制、非低权限用户可写的目录。
-- 管理员账户不等于可用权限：若终端处于低完整性（Low Integrity，例如某些沙箱/受限终端），工具会给出警告并继续尝试；若 bcdedit 读取失败，请从资源管理器右键「以管理员身份运行」，或使用普通管理员控制台。可用 `--diag` 查看当前令牌的完整性 SID。
-- 由低完整性进程构建的 exe 会带 Low 完整性标签，Windows 会强制以 Low 权限运行；需在普通管理员控制台构建（产物为 High 标签），或在 High 控制台复制成新文件运行，或执行 `icacls "<exe路径>" /setintegritylevel High`。Medium 标签会把进程上限压到 Medium，工具会拒绝运行。
-- 未签名 exe 可能触发 SmartScreen「无法识别的应用」提示，选择「仍要运行」即可，与权限问题无关。
-- 是否真正关闭只能重启后验证；工具只保证「已写入并回读一致，待重启确认」。
-- UEFI 锁配置持久化在固件变量中（官方未公开变量名，社区称 VbsPolicy），工具无法直接读写。
-- WMI 状态查询在个别机器上可能较慢；超时后降级为注册表推断并在状态中标注「(推断)」。
+- 设计与测试范围：x64 的 Windows 10 / Windows 11（更早版本未验证，代码不会按版本拒绝运行）。
+- UEFI 锁：凭据保护有官方 SecConfig 流程；内存完整性带 UEFI 锁时官方要求进入 BIOS 关闭 Secure Boot；VBS 根锁没有官方关闭路径，深度阶段可能无效。
+- `DISABLE-VBS`、固件确认按键（社区常见 F3）、固件变量名（社区称 VbsPolicy）属于社区实践，不是官方文档内容。
+- `Scenarios\CredentialGuard\Enabled` 是未文档化场景键，只作为补充检测/关闭；官方禁用凭据保护的依据是 `LsaCfgFlags=0`。
+- 策略 `HypervisorEnforcedCodeIntegrity` / `LsaCfgFlags` 的 3（未配置）不会被写 0；策略值不在各自语义内时工具会跳过并提示。
+- 内存完整性被 WDAC（Windows Defender 应用程序控制）/App Control 策略或默认启用钉住时，写 0 后重启仍可能被拉回，工具会报回读校验未通过。
+- 基线快照固定为首次关闭前状态，直到还原成功；期间的其它系统改动也会在还原时回退。
+- 程序目录中的 runrecord、快照与 backup 由管理员权限进程读写；请放在管理员可控制、非低权限用户可写的目录。
+- 管理员账户不等于可用权限：完整性为 Low 且父进程不是 High 时，工具警告后继续尝试；父进程为 High（例如从管理员窗口启动低完整性文件）时，工具提示文件完整性标签问题并以退出码 3 结束。采集失败时请从资源管理器右键“以管理员身份运行”，或使用普通管理员控制台。可用 `--diag` 查看令牌完整性 SID。
+- 未签名 exe 可能触发 SmartScreen 提示，选择“仍要运行”即可。
+- 是否真正关闭只能在重启后验证；工具只保证“已写入并回读一致，待重启确认”。
+- UEFI 锁配置持久化在固件变量中，工具无法直接读写。
+- WMI（Windows 管理规范）状态查询在个别机器上可能较慢；超时后降级为注册表推断，并在状态中标注“(推断)”。
 
 ## 许可
 

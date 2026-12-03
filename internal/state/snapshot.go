@@ -2,15 +2,20 @@ package state
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 )
 
 // SchemaVersion 是快照与执行记录的结构版本。
-// 版本 1 的快照仍可读取：新增校验只要求本工具一直都会写入的字段。
 const SchemaVersion = 1
 
 // 快照类型。
@@ -53,17 +58,26 @@ func NewSnapshot(s *State, kind string) (*Snapshot, error) {
 	}, nil
 }
 
+// writeMu 串行化本进程内对状态文件的写入，避免并发写同一目标文件。
+var writeMu sync.Mutex
+
 // WriteAtomic 先写临时文件、落盘（fsync）后再改名。
 func WriteAtomic(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	writeMu.Lock()
+	defer writeMu.Unlock()
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp := fmt.Sprintf("%s.tmp-%d", path, os.Getpid())
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	cleanup := func() { _ = f.Close(); _ = os.Remove(tmp) }
+	tmp := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
 	if _, err := f.Write(data); err != nil {
 		cleanup()
 		return err
@@ -76,31 +90,54 @@ func WriteAtomic(path string, data []byte) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Chmod(tmp, 0o644); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
-// SaveSnapshot 把快照写入目录并返回完整路径。同名文件已存在时追加序号。
+// maxNameAttempts 限制快照/日志重名避让的尝试次数，避免异常情况下无限循环。
+const maxNameAttempts = 1000
+
+// SaveSnapshot 把快照写入目录并返回完整路径。同秒重名时在 kind 前追加序号。
 func SaveSnapshot(dir string, sn *Snapshot) (string, error) {
-	base := fmt.Sprintf("snapshot-%s-%s", time.Now().Format("20060102-150405"), sn.Kind)
-	path := filepath.Join(dir, base+".json")
-	for i := 2; ; i++ {
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			break
-		}
-		path = filepath.Join(dir, fmt.Sprintf("%s-%d.json", base, i))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
 	}
 	b, err := json.MarshalIndent(sn, "", "  ")
 	if err != nil {
 		return "", err
 	}
 	b = append(b, '\n')
-	if err := WriteAtomic(path, b); err != nil {
-		return "", err
+	stamp := time.Now().Format("20060102-150405")
+	for i := 1; i <= maxNameAttempts; i++ {
+		name := fmt.Sprintf("snapshot-%s-%s.json", stamp, sn.Kind)
+		if i > 1 {
+			name = fmt.Sprintf("snapshot-%s-%d-%s.json", stamp, i, sn.Kind)
+		}
+		path := filepath.Join(dir, name)
+		_, statErr := os.Stat(path)
+		switch {
+		case statErr == nil:
+			continue
+		case errors.Is(statErr, fs.ErrNotExist):
+			if err := WriteAtomic(path, b); err != nil {
+				return "", err
+			}
+			return path, nil
+		default:
+			return "", fmt.Errorf("检查快照文件名失败: %w", statErr)
+		}
 	}
-	return path, nil
+	return "", fmt.Errorf("无法分配唯一快照文件名（尝试 %d 次）", maxNameAttempts)
 }
 
-// LoadSnapshot 读取并严格校验快照。
+// LoadSnapshot 读取并校验快照。
 func LoadSnapshot(path string) (*Snapshot, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -125,12 +162,12 @@ func LoadSnapshot(path string) (*Snapshot, error) {
 	if err := validateBCD(sn.BCD); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	if len(sn.Registry) == 0 {
-		return nil, fmt.Errorf("快照缺少注册表数据: %s", path)
+	if err := validateRegistry(sn.Registry); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	for _, v := range sn.Registry {
-		if v.Key == "" || v.Name == "" {
-			return nil, fmt.Errorf("快照包含无效的注册表项: %s", path)
+	if sn.BCD.SecConfig.Exists {
+		if !sn.BCD.SecConfig.FieldSet("path", sn.BCD.SecConfig.Path, sn.BCD.SecConfig.PathSet) {
+			return nil, fmt.Errorf("快照的 SecConfig 引导项缺少 path: %s", path)
 		}
 	}
 	return &sn, nil
@@ -141,54 +178,114 @@ func validateBCD(b BCDState) error {
 		return fmt.Errorf("快照缺少 BCD 数据")
 	}
 	for _, name := range []string{"hypervisorlaunchtype", "vsmlaunchtype"} {
-		if _, ok := b.Current[name]; !ok {
+		v, ok := b.Current[name]
+		if !ok {
 			return fmt.Errorf("快照缺少 BCD {current} %s", name)
 		}
+		if v.Exists && strings.TrimSpace(v.Value) == "" {
+			return fmt.Errorf("快照 BCD {current} %s 存在但值为空", name)
+		}
 	}
-	if _, ok := b.BootMgr["bootsequence"]; !ok {
+	if v, ok := b.BootMgr["bootsequence"]; !ok {
 		return fmt.Errorf("快照缺少 BCD {bootmgr} bootsequence")
+	} else if v.Exists && strings.TrimSpace(v.Value) == "" {
+		return fmt.Errorf("快照 BCD {{bootmgr}} bootsequence 存在但值为空")
 	}
 	return nil
 }
 
-// ListSnapshots 返回目录下按时间倒序排列的快照文件。
-func ListSnapshots(dir string) []string {
+func validateRegistry(vals []RegValue) error {
+	if len(vals) == 0 {
+		return fmt.Errorf("快照缺少注册表数据")
+	}
+	seen := map[string]bool{}
+	for _, v := range vals {
+		if v.Key == "" || v.Name == "" {
+			return fmt.Errorf("快照包含无效的注册表项")
+		}
+		id := strings.ToLower(v.Key) + "|" + strings.ToLower(v.Name)
+		if seen[id] {
+			return fmt.Errorf("快照包含重复的注册表项: %s\\%s", v.Key, v.Name)
+		}
+		seen[id] = true
+	}
+	for _, t := range WritableTargets() {
+		id := strings.ToLower(t.Key) + "|" + strings.ToLower(t.Name)
+		if !seen[id] {
+			return fmt.Errorf("快照缺少可还原的注册表项: %s\\%s", t.Key, t.Name)
+		}
+	}
+	return nil
+}
+
+// 兼容两种历史命名：序号在 kind 前（当前）或在 kind 后（旧）。
+var snapshotNamePattern = regexp.MustCompile(`^snapshot-(\d{8}-\d{6})(?:-(\d+))?-(pre-disable|pre-restore)(?:-(\d+))?\.json$`)
+
+type snapshotCandidate struct {
+	path string
+	ts   time.Time
+	seq  int
+}
+
+// LatestSnapshot 返回最新一份可用的关闭前快照；没有快照时返回空串。
+// 目录读失败或最新快照损坏时返回错误，不静默退回到更旧的快照。
+func LatestSnapshot(dir string) (string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("读取快照目录失败: %w", err)
 	}
-	var out []string
+	var list []snapshotCandidate
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
-		n := e.Name()
-		if len(n) > 13 && n[:9] == "snapshot-" && filepath.Ext(n) == ".json" {
-			out = append(out, filepath.Join(dir, n))
+		m := snapshotNamePattern.FindStringSubmatch(e.Name())
+		if m == nil || m[3] != KindPreDisable {
+			continue
 		}
-	}
-	sort.Sort(sort.Reverse(sort.StringSlice(out)))
-	return out
-}
-
-// LatestSnapshot 返回最新一份关闭前快照，没有则返回空串。
-func LatestSnapshot(dir string) string {
-	for _, p := range ListSnapshots(dir) {
-		sn, err := LoadSnapshot(p)
+		ts, err := time.ParseInLocation("20060102-150405", m[1], time.Local)
 		if err != nil {
 			continue
 		}
-		if sn.Kind == KindPreDisable {
-			return p
+		seq := 1
+		for _, g := range []string{m[2], m[4]} {
+			if g == "" {
+				continue
+			}
+			n, err := strconv.Atoi(g)
+			if err != nil {
+				continue
+			}
+			if n > seq {
+				seq = n
+			}
 		}
+		list = append(list, snapshotCandidate{path: filepath.Join(dir, e.Name()), ts: ts, seq: seq})
 	}
-	return ""
+	if len(list) == 0 {
+		return "", nil
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].ts.Equal(list[j].ts) {
+			return list[i].seq > list[j].seq
+		}
+		return list[i].ts.After(list[j].ts)
+	})
+	best := list[0].path
+	if _, err := LoadSnapshot(best); err != nil {
+		return "", fmt.Errorf("最新快照不可用（%s）: %w", filepath.Base(best), err)
+	}
+	return best, nil
 }
 
 // RunRecord 记录执行状态，用于中断恢复与「上一轮是否无效」判断。
 type RunRecord struct {
 	Schema         int    `json:"schema"`
 	UpdatedAt      string `json:"updatedAt"`
+	UptimeSeconds  int64  `json:"uptimeSeconds,omitempty"`
 	StageA         bool   `json:"stageAApplied"`
 	Deep           bool   `json:"deepStageApplied"`
 	InProgress     bool   `json:"inProgress,omitempty"`
@@ -199,29 +296,59 @@ type RunRecord struct {
 	ESPLetter      string `json:"espLetter,omitempty"`
 }
 
-// LoadRecord 读取执行记录；不存在或损坏时返回 nil。
-func LoadRecord(dir string) *RunRecord {
+// LoadRecord 读取执行记录。
+// 返回 (nil,nil) 表示记录不存在；(nil,err) 表示记录存在但不可读/损坏/版本不符，
+// 调用方不得把后者当成「没有记录」。
+func LoadRecord(dir string) (*RunRecord, error) {
 	b, err := os.ReadFile(filepath.Join(dir, "runrecord.json"))
 	if err != nil {
-		return nil
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("读取执行记录失败: %w", err)
 	}
 	var r RunRecord
 	if err := json.Unmarshal(b, &r); err != nil {
-		return nil
+		return nil, fmt.Errorf("执行记录损坏: %w", err)
 	}
 	if r.Schema != SchemaVersion {
-		return nil
+		return nil, fmt.Errorf("执行记录版本不支持: %d（本工具支持 %d）", r.Schema, SchemaVersion)
 	}
-	return &r
+	return &r, nil
 }
 
-// SaveRecord 写入执行记录。
+// SaveRecord 写入执行记录。函数不修改调用方传入的结构体。
 func SaveRecord(dir string, r *RunRecord) error {
-	r.Schema = SchemaVersion
-	r.UpdatedAt = time.Now().Format(time.RFC3339)
-	b, err := json.MarshalIndent(r, "", "  ")
+	if r == nil {
+		return fmt.Errorf("执行记录为空")
+	}
+	cp := *r
+	cp.Schema = SchemaVersion
+	cp.UpdatedAt = time.Now().Format(time.RFC3339)
+	cp.UptimeSeconds = uptimeSeconds()
+	b, err := json.MarshalIndent(&cp, "", "  ")
 	if err != nil {
 		return err
 	}
 	return WriteAtomic(filepath.Join(dir, "runrecord.json"), append(b, '\n'))
+}
+
+// CleanupTempFiles 删除目录下由本工具原子写留下的临时文件（*.tmp-*）。
+func CleanupTempFiles(dir string) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if strings.Contains(e.Name(), ".tmp-") {
+			if err := os.Remove(filepath.Join(dir, e.Name())); err == nil {
+				n++
+			}
+		}
+	}
+	return n
 }

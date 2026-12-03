@@ -3,14 +3,22 @@
 /logs/
 /snapshots/
 /backup/
+/runrecord.json
+buildtest*.ps1
 *.exe
 *.log
 
 # ---- 本地工具链（build.ps1 可自动下载重建）----
 /.toolchain/
 
-# ---- 仅本地参考的文档 ----
+# ---- 仅本地参考的审查/验证文档（不上传）----
 /docs/REVIEW-*.md
+
+# ---- 覆盖率与临时文件 ----
+/coverage/
+coverage.*
+*.prof
+*.tmp
 
 # ---- 本机凭据与 SSH 私钥（严禁提交）----
 /.keys/
@@ -29,7 +37,9 @@ id_ed25519*
 # ---- 编辑器 / 操作系统 ----
 .vscode/
 .idea/
+.vs/
 *.swp
+*.user
 Thumbs.db
 desktop.ini
 .DS_Store

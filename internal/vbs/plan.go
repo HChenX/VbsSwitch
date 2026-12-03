@@ -1,6 +1,7 @@
 package vbs
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -8,20 +9,26 @@ import (
 	"vbsswitch/internal/state"
 )
 
-// 计划里的一步。planner 只产生数据，executor 才真正改系统。
+// Item 是计划里的一步。planner 只产生数据，executor 才真正改系统。
 type Item struct {
 	ID     string
 	Action string
 	Key    string // 注册表路径 或 BCD 条目
 	Name   string // 值名 / BCD 字段名 / ESP 相对路径
-	Value  string // 目标值（DWORD 用十进制；ESP 路径为占位符时由执行器替换）
+	Value  string // 目标值（DWORD 用十进制；ESP 盘符用 {{ESP}} 占位符）
 	Title  string
 	Detail string
 	Undo   []Item
+
+	// Reg 用于按原类型/原数据还原注册表值（ActRegWrite）。
+	Reg *state.RegValue
+	// Resolved 记录执行时替换占位符后的实际写入值，供回读校验使用。
+	Resolved string
 }
 
 const (
 	ActRegSet      = "reg.set"
+	ActRegWrite    = "reg.write"
 	ActRegDel      = "reg.del"
 	ActBCDSet      = "bcd.set"
 	ActBCDDelValue = "bcd.delvalue"
@@ -48,7 +55,7 @@ type Plan struct {
 	Deep  bool
 	Notes []string
 	ESP   ESPPlan
-	// ModifiesConfig 表示计划包含会改变配置的写入（S1-S3/深度阶段）；
+	// ModifiesConfig 表示计划包含会改变配置的写入（常规阶段或深度阶段）；
 	// 只清理遗留引导项的计划不改变系统配置，不需要新建关闭前基线快照。
 	ModifiesConfig bool
 }
@@ -58,6 +65,20 @@ func (p *Plan) Empty() bool { return p == nil || len(p.Items) == 0 }
 
 func (p *Plan) note(s string) { p.Notes = append(p.Notes, s) }
 
+// recomputeModifiesConfig 按计划中的实际步骤计算是否会改配置：
+// 仅清理遗留引导项/悬空 bootsequence 的步骤不改变配置，不需要新建基线快照。
+func (p *Plan) recomputeModifiesConfig() {
+	p.ModifiesConfig = false
+	for _, it := range p.Items {
+		switch it.ID {
+		case "bcd.bootseq.clear", "bcd.secconfig.delete":
+			continue
+		}
+		p.ModifiesConfig = true
+		return
+	}
+}
+
 func num(v uint32) string { return strconv.FormatUint(uint64(v), 10) }
 
 func displayNum(v uint32, exists bool) string {
@@ -65,6 +86,13 @@ func displayNum(v uint32, exists bool) string {
 		return "<不存在>"
 	}
 	return num(v)
+}
+
+func displayValue(v string, exists bool) string {
+	if !exists {
+		return "<未设置>"
+	}
+	return v
 }
 
 // dwordItem 生成写 DWORD 的步骤，并按原状态生成撤销项。
@@ -87,14 +115,6 @@ func dwordItem(id, key, name string, from uint32, fromExists bool, to uint32, ti
 			Title: undoTitle, Detail: "删除 " + name}}
 	}
 	return it
-}
-
-// regDeleteItem 生成删除注册表值的步骤。
-func regDeleteItem(id, key, name, title string, undo []Item) Item {
-	return Item{
-		ID: id, Action: ActRegDel, Key: key, Name: name, Title: title,
-		Detail: "删除 " + name, Undo: undo,
-	}
 }
 
 func bcdSetItem(id, entry, name, from, to string, fromExists bool) Item {
@@ -123,15 +143,55 @@ func bcdDeleteValueItem(id, entry, name, title, detail string, undo []Item) Item
 		Title: title, Detail: detail, Undo: undo}
 }
 
-func displayValue(v string, exists bool) string {
-	if !exists {
-		return "<未设置>"
-	}
-	return v
-}
-
 func pointsToSec(v string) bool {
 	return strings.Contains(strings.ToLower(v), strings.ToLower(bcd.SecGUID))
+}
+
+// deviceValue 把 SecConfig 的 device 值规范化为当次 ESP 盘符占位符。
+// 官方流程每次都用当次挂载的 ESP 盘符，旧盘符不能跨时间复用。
+func deviceValue(v string) string {
+	t := strings.TrimSpace(v)
+	if strings.HasPrefix(strings.ToLower(t), "partition=") {
+		return "partition={{ESP}}:"
+	}
+	return t
+}
+
+// restoreRegItem 按「当前状态 -> 快照」生成一个注册表还原步骤。
+func restoreRegItem(want, cur state.RegValue) (Item, bool) {
+	id := "restore.reg." + keyAlias(want.Key) + "." + want.Name
+	if want.Exists {
+		if cur.Exists && cur.SameAs(want) {
+			return Item{}, false
+		}
+		it := Item{
+			ID: id, Action: ActRegWrite, Key: want.Key, Name: want.Name,
+			Reg:    &want,
+			Title:  "还原 " + want.Name,
+			Detail: want.Name + ": " + regValueString(cur) + " -> " + regValueString(want),
+		}
+		if cur.Exists {
+			c := cur
+			it.Undo = []Item{{Action: ActRegWrite, Key: want.Key, Name: want.Name, Reg: &c,
+				Title: "撤销: 恢复 " + want.Name, Detail: want.Name + " 恢复为 " + regValueString(cur)}}
+		} else {
+			it.Undo = []Item{{Action: ActRegDel, Key: want.Key, Name: want.Name,
+				Title: "撤销: 删除 " + want.Name, Detail: "删除 " + want.Name}}
+		}
+		return it, true
+	}
+	if !cur.Exists {
+		return Item{}, false
+	}
+	c := cur
+	it := Item{
+		ID: "restore.reg.del." + keyAlias(want.Key) + "." + want.Name, Action: ActRegDel, Key: want.Key, Name: want.Name,
+		Title:  "删除 " + want.Name,
+		Detail: "删除 " + want.Name,
+		Undo: []Item{{Action: ActRegWrite, Key: want.Key, Name: want.Name, Reg: &c,
+			Title: "撤销: 恢复 " + want.Name, Detail: "恢复为 " + regValueString(cur)}},
+	}
+	return it, true
 }
 
 // PlanDisable 计算「关闭 VBS」的最小改动计划。
@@ -145,21 +205,26 @@ func PlanDisable(s *state.State, rec *state.RunRecord, forceDeep bool) *Plan {
 		}
 	}
 
-	needWork := s.Running() || s.HVCIEnabled() || s.CredGuardEnabled() ||
+	needWork := s.Running() || s.VBSConfigured() || s.HVCIEnabled() || s.CredGuardEnabled() ||
 		s.PolicySwitchesEnabled() || s.UEFILocked()
 
 	if !needWork && !forceDeep {
-		p.note("VBS 与内存完整性均未运行，无需改动")
+		if pendingDeepStage(rec, s) {
+			p.note("上一轮深度阶段已执行但尚未重启确认，保留 SecConfig 引导项与 bootsequence；请先重启完成固件确认")
+			return p
+		}
+		p.note("VBS 与内存完整性均未运行且未配置，无需改动")
 		if items := cleanupSecItems(s); len(items) > 0 {
 			p.note("检测到上次遗留的引导项，将一并清理")
 			p.Items = append(p.Items, items...)
 		}
+		p.recomputeModifiesConfig()
 		return p
 	}
-	p.ModifiesConfig = true
 
-	// S1：策略开关值统一写 0。只处理官方定义为「开关」的值；
-	// Secure Launch / 机器身份隔离等是模式值，0 不代表关闭，不在此处理。
+	// 常规阶段：策略开关值统一写 0。
+	// 官方定义为「开关」的只有 EnableVirtualizationBasedSecurity / HypervisorEnforcedCodeIntegrity / LsaCfgFlags；
+	// 模式值（如 Secure Launch）与未配置值（3=NotConfigured）不写。
 	for _, t := range state.WritableTargets() {
 		if t.Key != state.KeyPolicy {
 			continue
@@ -172,13 +237,21 @@ func PlanDisable(s *state.State, rec *state.RunRecord, forceDeep bool) *Plan {
 			p.note("策略值 " + t.Name + " 类型不是 REG_DWORD，已跳过")
 			continue
 		}
-		if *v.Dword != 0 {
+		d := *v.Dword
+		switch {
+		case d == 0:
+			continue
+		case state.PolicyValueNotConfigured(t.Name, d):
+			p.note("策略值 " + t.Name + " 为未配置(3)，保持不动")
+		case state.PolicySwitchEnabled(t.Name, d):
 			p.Items = append(p.Items, dwordItem("reg.policy."+t.Name, t.Key, t.Name,
-				*v.Dword, true, 0, "显式关闭策略 "+t.Name))
+				d, true, 0, "显式关闭策略 "+t.Name))
+		default:
+			p.note("策略值 " + t.Name + "=" + num(d) + " 不在官方语义内，已跳过")
 		}
 	}
 
-	// S2：本地注册表。目标值都是 REG_DWORD 0。
+	// 常规阶段：本地注册表。目标值都是 REG_DWORD 0。
 	ensureZero := func(id, key, name, title string, required bool) {
 		if !required {
 			return
@@ -207,7 +280,7 @@ func PlanDisable(s *state.State, rec *state.RunRecord, forceDeep bool) *Plan {
 			*v.Dword, true, 0, "关闭凭据保护场景状态"))
 	}
 
-	// S3：启动配置。
+	// 常规阶段：启动配置。
 	if hv, ok := s.BCD.Current["hypervisorlaunchtype"]; !ok || !hv.Exists || !strings.EqualFold(hv.Value, "off") {
 		p.Items = append(p.Items, bcdSetItem("bcd.hypervisor", "{current}", "hypervisorlaunchtype",
 			hv.Value, "off", hv.Exists))
@@ -216,21 +289,31 @@ func PlanDisable(s *state.State, rec *state.RunRecord, forceDeep bool) *Plan {
 		p.Items = append(p.Items, bcdSetItem("bcd.vsm", "{current}", "vsmlaunchtype", vsm.Value, "off", true))
 	}
 
-	// 深度阶段判定：UEFI 锁、上一轮已完成的常规阶段无效、或 --deep。
+	// 深度阶段判定：UEFI 锁、上一轮已完成的常规/深度阶段无效、或 --deep。
 	prevFailed := rec != nil && rec.Completed && (rec.StageA || rec.Deep) &&
 		s.Running() && state.RebootedSince(rec)
 	needDeep := forceDeep || s.UEFILocked() || prevFailed
 
 	if !needDeep {
+		if pendingDeepStage(rec, s) {
+			p.note("上一轮深度阶段已执行但尚未重启确认，保留 SecConfig 引导项与 bootsequence；请先重启完成固件确认")
+			return p
+		}
 		if items := cleanupSecItems(s); len(items) > 0 {
 			p.note("检测到上次遗留的引导项（或悬空的 bootsequence），将一并清理")
 			p.Items = append(p.Items, items...)
 		}
+		p.recomputeModifiesConfig()
 		return p
 	}
 
 	if !strings.EqualFold(s.Firmware, "UEFI") {
 		p.note("当前固件不是 UEFI，无法使用 SecConfig 深度阶段；若仍有 UEFI 锁，需要进 BIOS 关闭")
+		if items := cleanupSecItems(s); len(items) > 0 {
+			p.note("检测到遗留的引导项（或悬空的 bootsequence），将一并清理")
+			p.Items = append(p.Items, items...)
+		}
+		p.recomputeModifiesConfig()
 		return p
 	}
 
@@ -238,6 +321,8 @@ func PlanDisable(s *state.State, rec *state.RunRecord, forceDeep bool) *Plan {
 	switch {
 	case s.CGLocked() && !s.HVCILocked() && !s.VBSLocked():
 		p.note("检测到 Credential Guard UEFI 锁，执行官方 SecConfig 流程")
+	case rec != nil && rec.Deep && prevFailed:
+		p.note("上次已执行深度阶段、重启后 VBS 仍在运行，本轮再次进入深度阶段；若仍无效，请按官方路径在 UEFI BIOS 关闭 Secure Boot")
 	case prevFailed:
 		p.note("上次已执行常规阶段、重启后 VBS 仍在运行，本轮自动升级到深度阶段")
 	case forceDeep:
@@ -251,27 +336,51 @@ func PlanDisable(s *state.State, rec *state.RunRecord, forceDeep bool) *Plan {
 		p.note("已存在 SecConfig 引导项，深度阶段将改写其字段而不删除")
 	}
 	p.Items = append(p.Items, deepItems(s, p.ESP)...)
-	if len(p.Items) == 0 && s.Running() {
-		p.note("未发现可执行的改动，但 VBS 仍在运行；请检查策略或固件锁")
-	}
+	p.recomputeModifiesConfig()
 	return p
 }
 
+// pendingDeepStage 判断上一轮深度阶段是否已执行但尚未重启确认。
+func pendingDeepStage(rec *state.RunRecord, s *state.State) bool {
+	if rec == nil || !rec.Completed || !rec.Deep || state.RebootedSince(rec) {
+		return false
+	}
+	if s.BCD.SecConfig.Exists {
+		return true
+	}
+	if bs, ok := s.BCD.BootMgr["bootsequence"]; ok && bs.Exists && pointsToSec(bs.Value) {
+		return true
+	}
+	return false
+}
+
 // secEntryUndo 生成「重建 SecConfig 引导项」的撤销序列。
-func secEntryUndo(sec state.SecEntry) []Item {
+// dynamicDevice 为 true 时 device 使用当次 ESP 盘符占位符（还原路径已挂载 ESP）。
+func secEntryUndo(sec state.SecEntry, dynamicDevice bool) []Item {
 	desc := sec.Description
 	if desc == "" {
 		desc = bcd.SecDescription
 	}
 	u := []Item{{Action: ActBCDCreate, Key: bcd.SecGUID, Name: desc, Value: "osloader",
 		Title: "撤销: 重建 SecConfig 引导项"}}
-	for _, f := range []struct{ name, value string }{
-		{"path", sec.Path}, {"device", sec.Device}, {"loadoptions", sec.LoadOptions},
+	for _, f := range []struct {
+		name  string
+		value string
+		set   bool
+	}{
+		{"path", sec.Path, sec.FieldSet("path", sec.Path, sec.PathSet)},
+		{"device", sec.Device, sec.FieldSet("device", sec.Device, sec.DeviceSet)},
+		{"loadoptions", sec.LoadOptions, sec.FieldSet("loadoptions", sec.LoadOptions, sec.LoadOptionsSet)},
 	} {
-		if f.value != "" {
-			u = append(u, Item{Action: ActBCDSet, Key: bcd.SecGUID, Name: f.name, Value: f.value,
-				Title: "撤销: 恢复 SecConfig " + f.name})
+		if !f.set {
+			continue
 		}
+		val := f.value
+		if f.name == "device" && dynamicDevice {
+			val = deviceValue(f.value)
+		}
+		u = append(u, Item{Action: ActBCDSet, Key: bcd.SecGUID, Name: f.name, Value: val,
+			Title: "撤销: 恢复 SecConfig " + f.name})
 	}
 	return u
 }
@@ -300,7 +409,7 @@ func cleanupSecItems(s *state.State) []Item {
 			ID: "bcd.secconfig.delete", Action: ActBCDDelete, Key: bcd.SecGUID,
 			Title:  "清理遗留 SecConfig 引导项",
 			Detail: "删除 " + bcd.SecGUID,
-			Undo:   secEntryUndo(s.BCD.SecConfig),
+			Undo:   secEntryUndo(s.BCD.SecConfig, false),
 		})
 	}
 	return out
@@ -308,13 +417,12 @@ func cleanupSecItems(s *state.State) []Item {
 
 // deepItems 是 UEFI 锁场景下的一整套 SecConfig 步骤，顺序不可调换：
 // 挂载 -> 备份 -> 复制 -> 建项 -> 设置字段 -> 最后设 bootsequence -> 卸载。
+// 已满足的字段与 bootsequence 不重复写入。
 func deepItems(s *state.State, esp ESPPlan) []Item {
 	var out []Item
 	out = append(out, Item{ID: "esp.mount", Action: ActESPMount, Title: "挂载 EFI 系统分区"})
-	if !esp.Known {
-		out = append(out, Item{ID: "esp.backup", Action: ActESPBackup,
-			Name: bcd.SecPath, Title: "备份 ESP 上原有的 SecConfig.efi"})
-	}
+	out = append(out, Item{ID: "esp.backup", Action: ActESPBackup,
+		Name: bcd.SecPath, Title: "备份 ESP 上原有的 SecConfig.efi（已有可用备份时跳过）"})
 	// 必须把文件真正复制到 ESP：bootsequence 会指向它，文件不在就无法启动。
 	out = append(out, Item{ID: "esp.copy", Action: ActESPCopy,
 		Name: bcd.SecPath, Title: "把系统 SecConfig.efi 复制到 ESP"})
@@ -346,40 +454,43 @@ func deepItems(s *state.State, esp ESPPlan) []Item {
 		}
 		return it
 	}
-	out = append(out, fieldItem("bcd.secconfig.path", "path", bcd.SecPath, "设置 SecConfig 路径"))
+	if !pre.Exists || !strings.EqualFold(strings.TrimSpace(pre.Path), strings.TrimSpace(bcd.SecPath)) {
+		out = append(out, fieldItem("bcd.secconfig.path", "path", bcd.SecPath, "设置 SecConfig 路径"))
+	}
 	dev := fieldItem("bcd.secconfig.device", "device", "partition={{ESP}}:", "设置 SecConfig 设备")
 	dev.Detail = "设置 device = partition=<EFI 盘符>:"
 	out = append(out, dev)
-	out = append(out, fieldItem("bcd.secconfig.loadoptions", "loadoptions", bcd.SecLoadOptions, "设置 SecConfig 启动参数"))
+	if !pre.Exists || !strings.EqualFold(strings.TrimSpace(pre.LoadOptions), strings.TrimSpace(bcd.SecLoadOptions)) {
+		out = append(out, fieldItem("bcd.secconfig.loadoptions", "loadoptions", bcd.SecLoadOptions, "设置 SecConfig 启动参数"))
+	}
 
 	bs := s.BCD.BootMgr["bootsequence"]
-	item := Item{
-		ID: "bcd.bootseq.set", Action: ActBCDSet, Key: "{bootmgr}", Name: "bootsequence", Value: bcd.SecGUID,
-		Title:  "设置下次启动进入 SecConfig",
-		Detail: "bootsequence: " + displayValue(bs.Value, bs.Exists) + " -> " + bcd.SecGUID,
+	if !bs.Exists || !strings.EqualFold(strings.TrimSpace(bs.Value), bcd.SecGUID) {
+		item := Item{
+			ID: "bcd.bootseq.set", Action: ActBCDSet, Key: "{bootmgr}", Name: "bootsequence", Value: bcd.SecGUID,
+			Title:  "设置下次启动进入 SecConfig",
+			Detail: "bootsequence: " + displayValue(bs.Value, bs.Exists) + " -> " + bcd.SecGUID,
+		}
+		if bs.Exists {
+			item.Undo = []Item{{Action: ActBCDSet, Key: "{bootmgr}", Name: "bootsequence", Value: bs.Value,
+				Title: "撤销: 恢复 bootsequence", Detail: "恢复为 " + bs.Value}}
+		} else {
+			item.Undo = []Item{{Action: ActBCDDelValue, Key: "{bootmgr}", Name: "bootsequence",
+				Title: "撤销: 删除 bootsequence", Detail: "恢复为未设置"}}
+		}
+		out = append(out, item)
 	}
-	if bs.Exists {
-		item.Undo = []Item{{Action: ActBCDSet, Key: "{bootmgr}", Name: "bootsequence", Value: bs.Value,
-			Title: "撤销: 恢复 bootsequence", Detail: "恢复为 " + bs.Value}}
-	} else {
-		item.Undo = []Item{{Action: ActBCDDelValue, Key: "{bootmgr}", Name: "bootsequence",
-			Title: "撤销: 删除 bootsequence", Detail: "恢复为未设置"}}
-	}
-	out = append(out, item)
 	out = append(out, Item{ID: "esp.unmount", Action: ActESPUnmount, Title: "卸载 EFI 系统分区"})
 	return out
 }
 
 // PlanRestore 计算「还原到快照状态」的差异计划。
+// 顺序：注册表 -> BCD hyper/vsm -> 挂载 ESP（如需要）-> SecConfig 条目/字段 -> ESP 文件 -> bootsequence -> 卸载。
 func PlanRestore(s *state.State, sn *state.Snapshot, esp ESPPlan) *Plan {
 	p := &Plan{ESP: esp}
-	allowed := map[string]bool{}
-	for _, t := range state.WritableTargets() {
-		allowed[t.Key+"|"+t.Name] = true
-	}
 
 	for _, want := range sn.Registry {
-		if !allowed[want.Key+"|"+want.Name] {
+		if !state.IsWritableTarget(want.Key, want.Name) {
 			continue
 		}
 		cur, ok := s.Get(want.Key, want.Name)
@@ -387,53 +498,43 @@ func PlanRestore(s *state.State, sn *state.Snapshot, esp ESPPlan) *Plan {
 			p.note("当前状态缺少 " + want.Name + "，已跳过该项")
 			continue
 		}
-		if want.Exists {
-			if want.Dword == nil {
-				p.note("快照中的 " + want.Name + " 不是 DWORD，本工具不还原该类型，已跳过")
-				continue
-			}
-			if cur.Exists && cur.Dword != nil && *cur.Dword == *want.Dword {
-				continue
-			}
-			it := dwordItem("restore.reg."+keyAlias(want.Key)+"."+want.Name, want.Key, want.Name,
-				cur.DwordOr(0), cur.Exists && cur.Dword != nil, *want.Dword, "还原 "+want.Name)
-			it.Detail = want.Name + ": " + curString(cur) + " -> " + regValueString(want)
+		if it, ok := restoreRegItem(want, cur); ok {
 			p.Items = append(p.Items, it)
-			continue
 		}
-		if !cur.Exists {
-			continue
-		}
-		undo := []Item{}
-		if cur.Dword != nil {
-			undo = append(undo, Item{Action: ActRegSet, Key: want.Key, Name: want.Name, Value: num(*cur.Dword),
-				Title: "撤销: 恢复 " + want.Name, Detail: "恢复为 " + num(*cur.Dword)})
-		}
-		p.Items = append(p.Items, regDeleteItem("restore.reg.del."+keyAlias(want.Key)+"."+want.Name,
-			want.Key, want.Name, "删除 "+want.Name, undo))
 	}
 
 	p.Items = append(p.Items, restoreBCD(s, sn, "{current}", "hypervisorlaunchtype")...)
 	p.Items = append(p.Items, restoreBCD(s, sn, "{current}", "vsmlaunchtype")...)
 
-	curSec := s.BCD.SecConfig
+	uefi := strings.EqualFold(s.Firmware, "UEFI")
 	wantSec := sn.BCD.SecConfig
+	curSec := s.BCD.SecConfig
+	wantBoot := sn.BCD.BootMgr["bootsequence"]
+	curBoot := s.BCD.BootMgr["bootsequence"]
+
+	deviceNeedsMount := wantSec.Exists && wantSec.FieldSet("device", wantSec.Device, wantSec.DeviceSet)
+	espFileAction := esp.Created || esp.Backup != ""
+	needMount := uefi && (deviceNeedsMount || espFileAction)
+
+	if needMount {
+		p.Items = append(p.Items, Item{
+			ID: "restore.esp.mount", Action: ActESPMount, Title: "挂载 EFI 系统分区",
+			Undo: []Item{{Action: ActESPUnmount, Title: "撤销: 卸载 EFI 系统分区"}},
+		})
+	}
+
 	var secItems []Item
-	switch {
-	case !wantSec.Exists && curSec.Exists:
-		// 删除动作放到 bootsequence 处理之后，避免留下悬空引用。
-	case wantSec.Exists && !curSec.Exists:
+	if wantSec.Exists && !curSec.Exists {
 		secItems = append(secItems, Item{ID: "restore.secconfig.create", Action: ActBCDCreate,
 			Key: bcd.SecGUID, Name: wantSec.Description, Value: "osloader",
 			Title: "重建 SecConfig 引导项",
 			Undo:  []Item{{Action: ActBCDDelete, Key: bcd.SecGUID, Title: "撤销: 删除重建的引导项"}}})
-		secItems = append(secItems, secFieldItems(wantSec, state.SecEntry{}, false)...)
-	case wantSec.Exists && curSec.Exists:
-		secItems = append(secItems, secFieldItems(wantSec, curSec, true)...)
 	}
+	if wantSec.Exists {
+		secItems = append(secItems, secFieldItems(wantSec, curSec, curSec.Exists, uefi)...)
+	}
+	p.Items = append(p.Items, secItems...)
 
-	wantBoot := sn.BCD.BootMgr["bootsequence"]
-	curBoot := s.BCD.BootMgr["bootsequence"]
 	bootItem := restoreBCD(s, sn, "{bootmgr}", "bootsequence")
 	if wantBoot.Exists && pointsToSec(wantBoot.Value) && !wantSec.Exists {
 		// 快照自身是悬空状态：不能把指向不存在条目的 bootsequence 还原回来。
@@ -450,40 +551,45 @@ func PlanRestore(s *state.State, sn *state.Snapshot, esp ESPPlan) *Plan {
 	}
 
 	if wantSec.Exists {
-		p.Items = append(p.Items, secItems...)
+		// 重建/改写的条目：先还原 ESP 文件，再写 bootsequence，确保引用生效时文件已就位。
+		if uefi && esp.Backup != "" {
+			p.Items = append(p.Items,
+				Item{ID: "restore.esp.restore", Action: ActESPRestore, Name: bcd.SecPath,
+					Value: esp.Backup, Title: "从备份还原 ESP 上原有的 SecConfig.efi",
+					Detail: "backup: " + esp.Backup})
+		}
 		p.Items = append(p.Items, bootItem...)
 	} else {
+		// 删除方向：先清 bootsequence，再删条目，最后删 ESP 文件，避免任何时刻留下悬空引用。
 		p.Items = append(p.Items, bootItem...)
 		if curSec.Exists {
 			p.Items = append(p.Items, Item{ID: "restore.secconfig.delete", Action: ActBCDDelete,
 				Key: bcd.SecGUID, Title: "删除 SecConfig 引导项", Detail: "关闭前不存在，现在删除",
-				Undo: secEntryUndo(curSec)})
+				Undo: secEntryUndo(curSec, needMount)})
+		}
+		if uefi {
+			switch {
+			case esp.Created:
+				p.Items = append(p.Items,
+					Item{ID: "restore.esp.delete", Action: ActESPDelete, Key: bcd.SecGUID,
+						Name: bcd.SecPath, Title: "删除本工具复制的 SecConfig.efi"})
+			case esp.Backup != "":
+				p.Items = append(p.Items,
+					Item{ID: "restore.esp.restore", Action: ActESPRestore, Name: bcd.SecPath,
+						Value: esp.Backup, Title: "从备份还原 ESP 上原有的 SecConfig.efi",
+						Detail: "backup: " + esp.Backup})
+			}
 		}
 	}
-
-	// ESP 上的 SecConfig.efi：本工具新建的删掉；原本就有备份的还原回去。
-	if strings.EqualFold(s.Firmware, "UEFI") {
-		switch {
-		case esp.Created:
-			p.Items = append(p.Items,
-				Item{ID: "restore.esp.mount", Action: ActESPMount, Title: "挂载 EFI 系统分区",
-					Undo: []Item{{Action: ActESPUnmount, Title: "撤销: 卸载 EFI 系统分区"}}},
-				Item{ID: "restore.esp.delete", Action: ActESPDelete, Key: bcd.SecGUID,
-					Name: bcd.SecPath, Title: "删除本工具复制的 SecConfig.efi"},
-				Item{ID: "restore.esp.unmount", Action: ActESPUnmount, Title: "卸载 EFI 系统分区"},
-			)
-		case esp.Backup != "":
-			p.Items = append(p.Items,
-				Item{ID: "restore.esp.mount", Action: ActESPMount, Title: "挂载 EFI 系统分区",
-					Undo: []Item{{Action: ActESPUnmount, Title: "撤销: 卸载 EFI 系统分区"}}},
-				Item{ID: "restore.esp.restore", Action: ActESPRestore, Name: bcd.SecPath,
-					Value: esp.Backup, Title: "从备份还原 ESP 上原有的 SecConfig.efi",
-					Detail: "backup: " + esp.Backup},
-				Item{ID: "restore.esp.unmount", Action: ActESPUnmount, Title: "卸载 EFI 系统分区"},
-			)
-		}
-	} else if esp.Created || esp.Backup != "" {
+	if !uefi && (esp.Created || esp.Backup != "") {
 		p.note("当前固件不是 UEFI，无法处理 ESP 上的 SecConfig.efi；如需要请手动恢复 backup 目录中的文件")
+	}
+	if wantSec.Exists && deviceNeedsMount && !uefi {
+		p.note("当前固件不是 UEFI，device 只能按快照原值写回，无法改用当次盘符")
+	}
+
+	if needMount {
+		p.Items = append(p.Items, Item{ID: "restore.esp.unmount", Action: ActESPUnmount, Title: "卸载 EFI 系统分区"})
 	}
 
 	if len(p.Items) == 0 && len(p.Notes) == 0 {
@@ -492,32 +598,69 @@ func PlanRestore(s *state.State, sn *state.Snapshot, esp ESPPlan) *Plan {
 	return p
 }
 
-// secFieldItems 生成 SecConfig 字段差异项；entryExisted 为 false 时是新建条目的初始化，不生成撤销项。
-func secFieldItems(want, cur state.SecEntry, entryExisted bool) []Item {
-	var out []Item
-	fields := []struct{ name, want, cur string }{
-		{"path", want.Path, cur.Path},
-		{"device", want.Device, cur.Device},
-		{"loadoptions", want.LoadOptions, cur.LoadOptions},
-		{"description", want.Description, cur.Description},
+// secFieldItems 生成 SecConfig 字段差异项。
+// entryExisted 为 false 时是新建条目的初始化，不生成撤销项。
+// dynamicDevice 为 true 时 device 使用当次 ESP 盘符占位符。
+func secFieldItems(want, cur state.SecEntry, entryExisted bool, dynamicDevice bool) []Item {
+	type field struct {
+		name    string
+		want    string
+		wantSet bool
+		cur     string
+		curSet  bool
 	}
+	fields := []field{
+		{"description", want.Description, want.FieldSet("description", want.Description, want.DescriptionSet),
+			cur.Description, cur.FieldSet("description", cur.Description, cur.DescriptionSet)},
+		{"path", want.Path, want.FieldSet("path", want.Path, want.PathSet),
+			cur.Path, cur.FieldSet("path", cur.Path, cur.PathSet)},
+		{"device", want.Device, want.FieldSet("device", want.Device, want.DeviceSet),
+			cur.Device, cur.FieldSet("device", cur.Device, cur.DeviceSet)},
+		{"loadoptions", want.LoadOptions, want.FieldSet("loadoptions", want.LoadOptions, want.LoadOptionsSet),
+			cur.LoadOptions, cur.FieldSet("loadoptions", cur.LoadOptions, cur.LoadOptionsSet)},
+	}
+	var out []Item
 	for _, f := range fields {
-		if strings.TrimSpace(f.want) == "" {
+		id := "restore.secconfig." + f.name
+		if !f.wantSet {
+			if !f.curSet {
+				continue
+			}
+			it := Item{ID: id, Action: ActBCDDelValue, Key: bcd.SecGUID, Name: f.name,
+				Title: "删除 SecConfig " + f.name, Detail: "关闭前不存在该字段，现在删除"}
+			if entryExisted {
+				it.Undo = []Item{{Action: ActBCDSet, Key: bcd.SecGUID, Name: f.name, Value: f.cur,
+					Title: "撤销: 恢复 " + f.name, Detail: "恢复为 " + f.cur}}
+			}
+			out = append(out, it)
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(f.want), strings.TrimSpace(f.cur)) {
+		target := f.want
+		numeric := false
+		if f.name == "device" && dynamicDevice {
+			target = deviceValue(f.want)
+			numeric = true
+		}
+		if f.curSet && !numeric && strings.EqualFold(strings.TrimSpace(f.want), strings.TrimSpace(f.cur)) {
 			continue
 		}
-		it := Item{ID: "restore.secconfig." + f.name, Action: ActBCDSet, Key: bcd.SecGUID,
-			Name: f.name, Value: f.want, Title: "还原 SecConfig " + f.name,
-			Detail: f.name + ": " + f.cur + " -> " + f.want}
+		it := Item{ID: id, Action: ActBCDSet, Key: bcd.SecGUID, Name: f.name, Value: target,
+			Title:  "还原 SecConfig " + f.name,
+			Detail: f.name + ": " + f.cur + " -> " + target}
+		if f.name == "device" && numeric {
+			it.Detail = "device: " + f.cur + " -> partition=<EFI 盘符>:"
+		}
 		if entryExisted {
-			if strings.TrimSpace(f.cur) == "" {
+			if f.curSet {
+				undoVal := f.cur
+				if f.name == "device" && dynamicDevice {
+					undoVal = deviceValue(f.cur)
+				}
+				it.Undo = []Item{{Action: ActBCDSet, Key: bcd.SecGUID, Name: f.name, Value: undoVal,
+					Title: "撤销: 恢复 " + f.name, Detail: f.name + " 恢复为 " + f.cur}}
+			} else {
 				it.Undo = []Item{{Action: ActBCDDelValue, Key: bcd.SecGUID, Name: f.name,
 					Title: "撤销: 恢复 " + f.name, Detail: f.name + " 恢复为未设置"}}
-			} else {
-				it.Undo = []Item{{Action: ActBCDSet, Key: bcd.SecGUID, Name: f.name, Value: f.cur,
-					Title: "撤销: 恢复 " + f.name, Detail: f.name + " 恢复为 " + f.cur}}
 			}
 		}
 		out = append(out, it)
@@ -532,7 +675,6 @@ func keyAlias(key string) string {
 		return key
 	}
 	alias := key[i+1:]
-	// DeviceGuard 在本地键与策略键下同名，用路径前缀区分。
 	if strings.HasPrefix(strings.ToLower(key), "software\\") {
 		return "policy." + alias
 	}
@@ -576,16 +718,6 @@ func restoreBCD(s *state.State, sn *state.Snapshot, entry, name string) []Item {
 }
 
 func regValueString(v state.RegValue) string {
-	if v.Dword != nil {
-		return num(*v.Dword)
-	}
-	if v.Str != nil {
-		return *v.Str
-	}
-	return ""
-}
-
-func curString(v state.RegValue) string {
 	if !v.Exists {
 		return "<不存在>"
 	}
@@ -595,5 +727,8 @@ func curString(v state.RegValue) string {
 	if v.Str != nil {
 		return *v.Str
 	}
-	return "<二进制>"
+	if len(v.Data) > 0 {
+		return fmt.Sprintf("<二进制 %d 字节>", len(v.Data))
+	}
+	return "<空>"
 }

@@ -1,10 +1,10 @@
 package state
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -65,12 +65,14 @@ var registryTargets = []regTarget{
 
 // RegValue 是可序列化的注册表值快照。
 type RegValue struct {
-	Key    string  `json:"key"`
-	Name   string  `json:"name"`
-	Exists bool    `json:"exists"`
-	Type   string  `json:"type,omitempty"`
-	Dword  *uint32 `json:"dword,omitempty"`
-	Str    *string `json:"str,omitempty"`
+	Key     string  `json:"key"`
+	Name    string  `json:"name"`
+	Exists  bool    `json:"exists"`
+	Type    string  `json:"type,omitempty"`
+	RegType uint32  `json:"regType,omitempty"`
+	Dword   *uint32 `json:"dword,omitempty"`
+	Str     *string `json:"str,omitempty"`
+	Data    []byte  `json:"data,omitempty"`
 }
 
 // DwordOr 返回 DWORD 值，不存在或类型不符时返回默认值。
@@ -81,6 +83,74 @@ func (v RegValue) DwordOr(def uint32) uint32 {
 	return def
 }
 
+// StrOr 返回字符串值，不存在或类型不符时返回默认值。
+func (v RegValue) StrOr(def string) string {
+	if v.Exists && v.Str != nil {
+		return *v.Str
+	}
+	return def
+}
+
+// EffectiveType 返回值的实际注册表类型；旧快照没有 RegType 时按 Type/Dword/Str 推断。
+func (v RegValue) EffectiveType() uint32 {
+	if v.RegType != 0 {
+		return v.RegType
+	}
+	switch v.Type {
+	case "REG_DWORD":
+		return winapi.REG_DWORD
+	case "REG_SZ":
+		return winapi.REG_SZ
+	case "REG_EXPAND_SZ":
+		return winapi.REG_EXPAND_SZ
+	}
+	switch {
+	case v.Dword != nil:
+		return winapi.REG_DWORD
+	case v.Str != nil:
+		return winapi.REG_SZ
+	}
+	return winapi.REG_BINARY
+}
+
+// Encoded 返回写回注册表所需的类型与原始数据。
+func (v RegValue) Encoded() (uint32, []byte) {
+	typ := v.EffectiveType()
+	switch typ {
+	case winapi.REG_DWORD:
+		d := v.DwordOr(0)
+		return typ, []byte{byte(d), byte(d >> 8), byte(d >> 16), byte(d >> 24)}
+	case winapi.REG_SZ, winapi.REG_EXPAND_SZ:
+		u := utf16.Encode([]rune(v.StrOr("")))
+		out := make([]byte, 0, len(u)*2+2)
+		for _, c := range u {
+			out = append(out, byte(c), byte(c>>8))
+		}
+		return typ, append(out, 0, 0)
+	}
+	return typ, append([]byte(nil), v.Data...)
+}
+
+// SameAs 判断两个值是否完全一致（存在性/类型/数据）。
+func (v RegValue) SameAs(o RegValue) bool {
+	if v.Exists != o.Exists {
+		return false
+	}
+	if !v.Exists {
+		return true
+	}
+	if v.EffectiveType() != o.EffectiveType() {
+		return false
+	}
+	switch v.EffectiveType() {
+	case winapi.REG_DWORD:
+		return v.DwordOr(0) == o.DwordOr(0)
+	case winapi.REG_SZ, winapi.REG_EXPAND_SZ:
+		return v.StrOr("") == o.StrOr("")
+	}
+	return bytes.Equal(v.Data, o.Data)
+}
+
 // BCDValue 是 BCD 中一个键值的存在性快照。
 type BCDValue struct {
 	Exists bool   `json:"exists"`
@@ -88,12 +158,25 @@ type BCDValue struct {
 }
 
 // SecEntry 是 SecConfig 引导项的内容快照。
+// *Set 字段表示该值在快照时是否存在；旧快照没有这些字段（nil）时按“值非空即存在”推断。
 type SecEntry struct {
-	Exists      bool   `json:"exists"`
-	Description string `json:"description,omitempty"`
-	Path        string `json:"path,omitempty"`
-	Device      string `json:"device,omitempty"`
-	LoadOptions string `json:"loadoptions,omitempty"`
+	Exists         bool   `json:"exists"`
+	Description    string `json:"description,omitempty"`
+	Path           string `json:"path,omitempty"`
+	Device         string `json:"device,omitempty"`
+	LoadOptions    string `json:"loadoptions,omitempty"`
+	DescriptionSet *bool  `json:"descriptionSet,omitempty"`
+	PathSet        *bool  `json:"pathSet,omitempty"`
+	DeviceSet      *bool  `json:"deviceSet,omitempty"`
+	LoadOptionsSet *bool  `json:"loadoptionsSet,omitempty"`
+}
+
+// FieldSet 判断某个字段在快照时是否存在。
+func (e SecEntry) FieldSet(name, value string, set *bool) bool {
+	if set != nil {
+		return *set
+	}
+	return strings.TrimSpace(value) != ""
 }
 
 // BCDState 是启动配置快照。
@@ -142,6 +225,16 @@ func WritableTargets() []RegTarget {
 	return out
 }
 
+// IsWritableTarget 判断某个注册表值是否属于工具可能写入的集合。
+func IsWritableTarget(key, name string) bool {
+	for _, t := range registryTargets {
+		if t.writable && strings.EqualFold(t.target.Key, key) && strings.EqualFold(t.target.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
 // Running 判断 VBS 是否在运行。
 func (s *State) Running() bool {
 	if s.VBSKnown {
@@ -151,6 +244,22 @@ func (s *State) Running() bool {
 		return true
 	}
 	return s.HVCIEnabled() || s.CredGuardEnabled()
+}
+
+// VBSConfigured 判断 VBS 是否处于「已配置」状态（含正在运行；重启或策略刷新后可能恢复运行）。
+func (s *State) VBSConfigured() bool {
+	if s.VBSKnown && s.VBSStatus >= 1 {
+		return true
+	}
+	if v, ok := s.Get(KeyDeviceGuard, "EnableVirtualizationBasedSecurity"); ok && v.Exists && v.DwordOr(0) == 1 {
+		return true
+	}
+	for _, id := range []int{1, 2, 3} {
+		if containsInt(s.SvcsConfigured, id) {
+			return true
+		}
+	}
+	return false
 }
 
 // HVCIRunning 判断内存完整性此刻是否真的在运行（WMI 运行位，只有重启后才会变）。
@@ -172,7 +281,7 @@ func (s *State) CredGuardEnabled() bool {
 		return true
 	}
 	for _, key := range []string{KeyLsa, KeyPolicy} {
-		if v, ok := s.Get(key, "LsaCfgFlags"); ok && v.Exists && v.DwordOr(0) != 0 {
+		if v, ok := s.Get(key, "LsaCfgFlags"); ok && v.Exists && PolicySwitchEnabled("LsaCfgFlags", v.DwordOr(0)) {
 			return true
 		}
 	}
@@ -226,14 +335,36 @@ func (s *State) LockKinds() []string {
 // UEFILocked 判断是否存在任一种 UEFI 锁。
 func (s *State) UEFILocked() bool { return len(s.LockKinds()) > 0 }
 
+// PolicySwitchEnabled 判断策略开关取值是否表示「开启」。
+// 官方 ADMX 枚举：EnableVirtualizationBasedSecurity 1=启用；HypervisorEnforcedCodeIntegrity、
+// LsaCfgFlags 的 1=带 UEFI 锁启用、2=不带锁启用；0=关闭；3=未配置（NotConfigured）。
+func PolicySwitchEnabled(name string, value uint32) bool {
+	switch name {
+	case "EnableVirtualizationBasedSecurity":
+		return value == 1
+	case "HypervisorEnforcedCodeIntegrity", "LsaCfgFlags":
+		return value == 1 || value == 2
+	}
+	return value == 1
+}
+
+// PolicyValueNotConfigured 判断策略开关取值是否为官方 ADMX 的 3=未配置（NotConfigured）。
+func PolicyValueNotConfigured(name string, value uint32) bool {
+	switch name {
+	case "HypervisorEnforcedCodeIntegrity", "LsaCfgFlags":
+		return value == 3
+	}
+	return false
+}
+
 // PolicySwitchesEnabled 判断策略键中是否有会启用 VBS 场景的开关值。
-// 只读诊断值（如 RequirePlatformSecurityFeatures）不计入。
+// 只读诊断值（如 RequirePlatformSecurityFeatures）与未配置值（3）不计入。
 func (s *State) PolicySwitchesEnabled() bool {
 	for _, t := range registryTargets {
 		if !t.writable || t.target.Key != KeyPolicy {
 			continue
 		}
-		if v, ok := s.Get(t.target.Key, t.target.Name); ok && v.Exists && v.DwordOr(0) != 0 {
+		if v, ok := s.Get(t.target.Key, t.target.Name); ok && v.Exists && PolicySwitchEnabled(t.target.Name, v.DwordOr(0)) {
 			return true
 		}
 	}
@@ -247,12 +378,16 @@ func RebootedSince(rec *RunRecord) bool {
 	if rec == nil || rec.UpdatedAt == "" {
 		return false
 	}
+	// 优先使用单调递增的系统运行时长：记录中的运行时长大于当前运行时长即说明已重启。
+	if rec.UptimeSeconds > 0 {
+		return uptimeSeconds() < rec.UptimeSeconds
+	}
+	// 兼容没有运行时长字段的旧记录：按更新时间的墙钟差与当前运行时长比较。
 	t, err := time.Parse(time.RFC3339, rec.UpdatedAt)
 	if err != nil {
 		return false
 	}
-	up := time.Duration(uptimeSeconds()) * time.Second
-	return time.Since(t) > up
+	return time.Since(t) > time.Duration(uptimeSeconds())*time.Second
 }
 
 // Get 按键+值名查采集结果。
@@ -276,8 +411,12 @@ func containsInt(xs []int, want int) bool {
 
 // Collect 采集当前系统状态。任一读取失败都会中止，避免把「读不到」写成「不存在」。
 func Collect(l *logx.Logger) (*State, error) {
+	fw, err := winapi.Firmware()
+	if err != nil {
+		return nil, fmt.Errorf("读取固件类型失败: %w", err)
+	}
 	s := &State{
-		Firmware: winapi.Firmware(),
+		Firmware: fw,
 		Registry: []RegValue{},
 		BCD: BCDState{
 			Current: map[string]BCDValue{},
@@ -285,15 +424,31 @@ func Collect(l *logx.Logger) (*State, error) {
 		},
 	}
 
-	s.Build, s.UBR = osBuild()
-	s.OS = osDescription(s)
-
-	if v, err := winapi.HKLMRead(KeySecureBoot, "UEFISecureBootEnabled"); err == nil && v.Exists {
-		d, ok := v.Dword()
-		s.SecureBoot = ok && d == 1
+	build, ubr, err := osBuild()
+	if err != nil {
+		return nil, err
+	}
+	s.Build, s.UBR = build, ubr
+	s.OS, err = osDescription(s)
+	if err != nil {
+		return nil, err
 	}
 
-	s.Pending = pendingReboot()
+	if v, err := winapi.HKLMRead(KeySecureBoot, "UEFISecureBootEnabled"); err != nil {
+		return nil, fmt.Errorf("读取安全启动状态失败: %w", err)
+	} else if v.Exists {
+		d, ok := v.Dword()
+		if !ok {
+			return nil, fmt.Errorf("安全启动状态值类型异常")
+		}
+		s.SecureBoot = d == 1
+	}
+
+	pending, err := pendingReboot()
+	if err != nil {
+		return nil, err
+	}
+	s.Pending = pending
 	probeVBS(s, l)
 
 	for _, t := range DefaultTargets() {
@@ -343,12 +498,19 @@ func readSecEntry() (SecEntry, error) {
 	if !e.Exists {
 		return e, nil
 	}
-	e.Description = m["description"]
-	e.Path = m["path"]
-	e.Device = m["device"]
-	e.LoadOptions = m["loadoptions"]
+	e.Description, e.DescriptionSet = m["description"], boolPtr(hasKey(m, "description"))
+	e.Path, e.PathSet = m["path"], boolPtr(hasKey(m, "path"))
+	e.Device, e.DeviceSet = m["device"], boolPtr(hasKey(m, "device"))
+	e.LoadOptions, e.LoadOptionsSet = m["loadoptions"], boolPtr(hasKey(m, "loadoptions"))
 	return e, nil
 }
+
+func hasKey(m map[string]string, key string) bool {
+	_, ok := m[key]
+	return ok
+}
+
+func boolPtr(v bool) *bool { return &v }
 
 func readReg(key, name string) (RegValue, error) {
 	v := RegValue{Key: key, Name: name}
@@ -360,6 +522,7 @@ func readReg(key, name string) (RegValue, error) {
 		return v, nil
 	}
 	v.Exists = true
+	v.RegType = got.Type
 	switch got.Type {
 	case winapi.REG_DWORD:
 		d, ok := got.Dword()
@@ -377,6 +540,7 @@ func readReg(key, name string) (RegValue, error) {
 		v.Str = &str
 	default:
 		v.Type = "REG_BINARY"
+		v.Data = append([]byte(nil), got.Data...)
 	}
 	return v, nil
 }
@@ -391,79 +555,110 @@ var editionNames = map[string]string{
 	"ProfessionalN":           "Pro N",
 	"ProfessionalWorkstation": "Pro for Workstations",
 	"ProfessionalEducation":   "Pro Education",
+	"Education":               "Education",
 	"Enterprise":              "Enterprise",
 	"EnterpriseN":             "Enterprise N",
 	"EnterpriseS":             "Enterprise LTSC",
-	"Education":               "Education",
 	"IoTEnterprise":           "IoT Enterprise",
 	"ServerStandard":          "Server Standard",
 	"ServerDatacenter":        "Server Datacenter",
 }
 
-func osDescription(s *State) string {
-	name, _ := winapi.HKLMRead(KeyCurVersion, "ProductName")
-	disp, _ := winapi.HKLMRead(KeyCurVersion, "DisplayVersion")
-	ed, _ := winapi.HKLMRead(KeyCurVersion, "EditionID")
+func osDescription(s *State) (string, error) {
+	name, err := winapi.HKLMRead(KeyCurVersion, "ProductName")
+	if err != nil {
+		return "", fmt.Errorf("读取 ProductName 失败: %w", err)
+	}
+	disp, err := winapi.HKLMRead(KeyCurVersion, "DisplayVersion")
+	if err != nil {
+		return "", fmt.Errorf("读取 DisplayVersion 失败: %w", err)
+	}
+	ed, err := winapi.HKLMRead(KeyCurVersion, "EditionID")
+	if err != nil {
+		return "", fmt.Errorf("读取 EditionID 失败: %w", err)
+	}
 	n, _ := name.Str()
 	d, _ := disp.Str()
 	e, _ := ed.Str()
+	return formatOSName(n, d, e, s.Build), nil
+}
 
-	// Windows 11 的 ProductName 仍写着 "Windows 10"，只能靠 build 号区分（22000 起）。
-	win := "Windows"
-	if s.Build >= 22000 {
-		win = "Windows 11"
-	} else if s.Build > 0 {
-		win = "Windows 10"
-	} else if n != "" {
-		win = strings.TrimSpace(n)
-	}
+// formatOSName 由产品名/版本/版本类型与 build 生成统一系统名称（不依赖界面语言）。
+func formatOSName(product, display, edition string, build int) string {
+	product = strings.TrimSpace(product)
+	display = strings.TrimSpace(display)
+	edition = strings.TrimSpace(edition)
 
-	if strings.Contains(strings.ToLower(n), "server") {
-		out := strings.TrimSpace(n)
-		if d != "" && !strings.Contains(out, d) {
-			out += " " + d
+	if strings.Contains(strings.ToLower(product), "server") {
+		out := product
+		if display != "" && !strings.Contains(out, display) {
+			out += " " + display
 		}
 		return out
 	}
 
-	edName := editionNames[e]
+	win := "Windows"
+	if build >= 22000 {
+		win = "Windows 11"
+	} else if build > 0 {
+		win = "Windows 10"
+	} else if product != "" {
+		win = product
+		product = ""
+	}
+
+	edName := editionNames[edition]
 	if edName == "" {
-		edName = e
+		edName = edition
 	}
 	out := win
-	if edName != "" {
+	if edName != "" && !strings.Contains(strings.ToLower(out), strings.ToLower(edName)) {
 		out += " " + edName
 	}
-	if d != "" {
-		out += " " + d
+	if display != "" && !strings.Contains(out, display) {
+		out += " " + display
 	}
-	return out
+	return strings.TrimSpace(out)
 }
 
-func osBuild() (int, int) {
-	b, _ := winapi.HKLMRead(KeyCurVersion, "CurrentBuildNumber")
-	bs, _ := b.Str()
-	n, _ := strconv.Atoi(strings.TrimSpace(bs))
-	u, _ := winapi.HKLMRead(KeyCurVersion, "UBR")
+func osBuild() (int, int, error) {
+	b, err := winapi.HKLMRead(KeyCurVersion, "CurrentBuildNumber")
+	if err != nil {
+		return 0, 0, fmt.Errorf("读取 CurrentBuildNumber 失败: %w", err)
+	}
+	bs, ok := b.Str()
+	if !ok || strings.TrimSpace(bs) == "" {
+		return 0, 0, fmt.Errorf("系统缺少 CurrentBuildNumber")
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(bs))
+	if err != nil {
+		return 0, 0, fmt.Errorf("CurrentBuildNumber 非法: %w", err)
+	}
+	u, err := winapi.HKLMRead(KeyCurVersion, "UBR")
+	if err != nil {
+		return 0, 0, fmt.Errorf("读取 UBR 失败: %w", err)
+	}
 	ubr := 0
 	if d, ok := u.Dword(); ok {
 		ubr = int(d)
 	} else if str, ok := u.Str(); ok {
 		ubr, _ = strconv.Atoi(strings.TrimSpace(str))
 	}
-	return n, ubr
+	return n, ubr, nil
 }
 
-func pendingReboot() bool {
+func pendingReboot() (bool, error) {
 	for _, k := range []string{
 		`SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending`,
 		`SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\PackagesPending`,
 	} {
-		if ok, _ := winapi.HKLMKeyExists(k); ok {
-			return true
+		if ok, err := winapi.HKLMKeyExists(k); err != nil {
+			return false, fmt.Errorf("读取待重启状态失败: %w", err)
+		} else if ok {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // probeVBS 通过 Win32_DeviceGuard 读取 VBS 与安全服务状态。
@@ -476,13 +671,18 @@ foreach ($x in @($g.SecurityServicesRunning))    { if ($null -ne $x) { $o.runnin
 foreach ($x in @($g.SecurityServicesConfigured)) { if ($null -ne $x) { $o.configured += [int]$x } }
 $o | ConvertTo-Json -Compress`
 
-	shell := "powershell.exe"
-	if p, err := exec.LookPath("pwsh.exe"); err == nil {
-		shell = p
+	shell, err := winapi.SystemExecutable(filepath.Join("WindowsPowerShell", "v1.0", "powershell.exe"))
+	if err != nil {
+		reason := "找不到系统 Windows PowerShell: " + err.Error() + "，已降级为注册表推断"
+		s.VBSSource = reason
+		if l != nil {
+			l.Warn("%s", reason)
+		}
+		return
 	}
 
 	enc := encodePS(script)
-	r := winapi.RunTimeout(20*time.Second, shell, "-NoProfile", "-NonInteractive", "-EncodedCommand", enc)
+	r := winapi.RunUTF8Timeout(20*time.Second, shell, "-NoProfile", "-NonInteractive", "-EncodedCommand", enc)
 
 	reason := ""
 	switch {
@@ -490,6 +690,8 @@ $o | ConvertTo-Json -Compress`
 		reason = filepath.Base(shell) + " 查询 Win32_DeviceGuard 超时"
 	case r.Err != nil:
 		reason = filepath.Base(shell) + " 执行失败: " + strings.TrimSpace(r.Stderr)
+	case r.ExitCode != 0:
+		reason = filepath.Base(shell) + fmt.Sprintf(" 退出码 %d: %s", r.ExitCode, strings.TrimSpace(r.Stderr))
 	default:
 		if payload := extractJSON(r.Stdout); payload != "" {
 			var parsed struct {
@@ -574,8 +776,8 @@ func LogState(s *State, l *logx.Logger) {
 	} else {
 		l.Warn("VBS 状态: %s [%s]", label, s.VBSSource)
 	}
-	l.Info("内存完整性(HVCI): %v   凭据保护(CG): %v   UEFI 锁: %v %v",
-		s.HVCIEnabled(), s.CredGuardEnabled(), s.UEFILocked(), s.LockKinds())
+	l.Info("内存完整性(HVCI): %v   凭据保护(CG): %v   VBS 已配置: %v   UEFI 锁: %v %v",
+		s.HVCIEnabled(), s.CredGuardEnabled(), s.VBSConfigured(), s.UEFILocked(), s.LockKinds())
 	logBCD(l, "hypervisorlaunchtype", s.BCD.Current["hypervisorlaunchtype"])
 	logBCD(l, "vsmlaunchtype", s.BCD.Current["vsmlaunchtype"])
 	logBCD(l, "{bootmgr} bootsequence", s.BCD.BootMgr["bootsequence"])

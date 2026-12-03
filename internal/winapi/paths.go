@@ -2,6 +2,9 @@ package winapi
 
 import (
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"syscall"
 	"unsafe"
 )
@@ -20,4 +23,22 @@ func SystemDirectory() (string, error) {
 		return "", errors.New("GetSystemDirectoryW 返回异常")
 	}
 	return syscall.UTF16ToString(buf[:int(got)]), nil
+}
+
+// SystemExecutable 返回 System32 下指定系统程序的绝对路径。
+// 外部命令一律用绝对路径执行，避免受当前目录/PATH 影响。
+func SystemExecutable(name string) (string, error) {
+	dir, err := SystemDirectory()
+	if err != nil {
+		return "", err
+	}
+	p := filepath.Join(dir, name)
+	st, err := os.Stat(p)
+	if err != nil {
+		return "", fmt.Errorf("系统程序 %s 不可用: %w", p, err)
+	}
+	if st.IsDir() {
+		return "", fmt.Errorf("系统程序路径是目录: %s", p)
+	}
+	return p, nil
 }

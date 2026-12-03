@@ -13,9 +13,7 @@ var (
 	procRegQueryValueExW = advapi32.NewProc("RegQueryValueExW")
 	procRegSetValueExW   = advapi32.NewProc("RegSetValueExW")
 	procRegDeleteValueW  = advapi32.NewProc("RegDeleteValueW")
-	procRegDeleteKeyW    = advapi32.NewProc("RegDeleteKeyW")
 	procRegCloseKey      = advapi32.NewProc("RegCloseKey")
-	procRegEnumValueW    = advapi32.NewProc("RegEnumValueW")
 )
 
 // 注册表常量（winreg.h）
@@ -27,12 +25,12 @@ const (
 
 	REG_SZ        = 1
 	REG_EXPAND_SZ = 2
+	REG_BINARY    = 3
 	REG_DWORD     = 4
 
 	ERROR_SUCCESS             = 0
 	ERROR_FILE_NOT_FOUND      = 2
 	ERROR_MORE_DATA           = 234
-	ERROR_NO_MORE_ITEMS       = 259
 	ERROR_INSUFFICIENT_BUFFER = 122
 )
 
@@ -155,8 +153,8 @@ func HKLMRead(path, name string) (Value, error) {
 	}
 }
 
-// HKLMWriteDword 写 REG_DWORD，键不存在时创建。
-func HKLMWriteDword(path, name string, v uint32) error {
+// HKLMWriteValue 写入指定类型与数据；键不存在时创建。
+func HKLMWriteValue(path, name string, typ uint32, data []byte) error {
 	h, err := openKey(path, KEY_WRITE, true)
 	if err != nil {
 		return err
@@ -166,14 +164,22 @@ func HKLMWriteDword(path, name string, v uint32) error {
 	if err != nil {
 		return err
 	}
-	d := v
+	var ptr uintptr
+	if len(data) > 0 {
+		ptr = uintptr(unsafe.Pointer(&data[0]))
+	}
 	ret, _, _ := procRegSetValueExW.Call(
-		h, uintptr(unsafe.Pointer(np)), 0, REG_DWORD,
-		uintptr(unsafe.Pointer(&d)), 4)
+		h, uintptr(unsafe.Pointer(np)), 0, uintptr(typ), ptr, uintptr(len(data)))
 	if ret != ERROR_SUCCESS {
-		return fmt.Errorf("RegSetValueEx(%s\\%s, dword %d) = %d", path, name, v, ret)
+		return fmt.Errorf("RegSetValueEx(%s\\%s, type %d) = %d", path, name, typ, ret)
 	}
 	return nil
+}
+
+// HKLMWriteDword 写 REG_DWORD，键不存在时创建。
+func HKLMWriteDword(path, name string, v uint32) error {
+	data := []byte{byte(v), byte(v >> 8), byte(v >> 16), byte(v >> 24)}
+	return HKLMWriteValue(path, name, REG_DWORD, data)
 }
 
 // HKLMDeleteValue 删除一个值；不存在视为成功。
@@ -195,58 +201,4 @@ func HKLMDeleteValue(path, name string) error {
 		return fmt.Errorf("RegDeleteValue(%s\\%s) = %d", path, name, ret)
 	}
 	return nil
-}
-
-// HKLMDeleteKey 删除 HKLM 下的一个键（不含子键）；不存在视为成功。
-func HKLMDeleteKey(path string) error {
-	p, err := syscall.UTF16PtrFromString(path)
-	if err != nil {
-		return err
-	}
-	ret, _, _ := procRegDeleteKeyW.Call(HKEY_LOCAL_MACHINE, uintptr(unsafe.Pointer(p)))
-	if ret != ERROR_SUCCESS && ret != ERROR_FILE_NOT_FOUND {
-		return fmt.Errorf("RegDeleteKey(%s) = %d", path, ret)
-	}
-	return nil
-}
-
-// HKLMEnumValueNames 列出键下的全部值名。
-func HKLMEnumValueNames(path string) ([]string, error) {
-	h, err := openKey(path, KEY_READ, false)
-	if err != nil {
-		if IsNotFound(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	defer procRegCloseKey.Call(h)
-
-	var names []string
-	var i uint32
-	for {
-		buf := make([]uint16, 256)
-		n := uint32(len(buf))
-		ret, _, _ := procRegEnumValueW.Call(
-			h, uintptr(i), uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&n)),
-			0, 0, 0, 0)
-		switch ret {
-		case ERROR_NO_MORE_ITEMS, ERROR_FILE_NOT_FOUND:
-			return names, nil
-		case ERROR_MORE_DATA, ERROR_INSUFFICIENT_BUFFER:
-			buf2 := make([]uint16, n+1)
-			n = uint32(len(buf2))
-			ret2, _, _ := procRegEnumValueW.Call(
-				h, uintptr(i), uintptr(unsafe.Pointer(&buf2[0])), uintptr(unsafe.Pointer(&n)),
-				0, 0, 0, 0)
-			if ret2 != ERROR_SUCCESS {
-				return names, fmt.Errorf("RegEnumValue(%s, %d) = %d", path, i, ret2)
-			}
-			names = append(names, syscall.UTF16ToString(buf2[:n]))
-		case ERROR_SUCCESS:
-			names = append(names, syscall.UTF16ToString(buf[:n]))
-		default:
-			return names, fmt.Errorf("RegEnumValue(%s, %d) = %d", path, i, ret)
-		}
-		i++
-	}
 }

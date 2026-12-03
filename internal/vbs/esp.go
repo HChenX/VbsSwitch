@@ -9,7 +9,7 @@ import (
 	"vbsswitch/internal/winapi"
 )
 
-// findFreeDrive 找一个未占用的盘符（从 X 往回找，避开常见数据盘）。
+// findFreeDrive 找一个未占用的盘符（先试 X/Y/Z/W/V/U，再试 T..N）。
 func findFreeDrive() (string, error) {
 	for _, letters := range []string{"XYZWVU", "TSRQPON"} {
 		for _, c := range letters {
@@ -22,18 +22,35 @@ func findFreeDrive() (string, error) {
 }
 
 // MountESP 用 mountvol 把 EFI 系统分区挂到空闲盘符，返回盘符（如 "X:"）。
-func MountESP(logf func(string, ...any)) (string, error) {
+// onMounted 在 mountvol 成功之后、EFI 目录校验之前调用，用于立即登记盘符并落盘执行记录；
+// 这样即使后续校验或中断导致失败，残留盘符也能被清理。
+func MountESP(onMounted func(string), logf func(string, ...any)) (string, error) {
 	d, err := findFreeDrive()
 	if err != nil {
 		return "", err
 	}
-	r := winapi.Run("mountvol.exe", d, "/s")
+	exe, err := winapi.SystemExecutable("mountvol.exe")
+	if err != nil {
+		return "", err
+	}
+	r := winapi.Run(exe, d, "/s")
 	if r.ExitCode != 0 {
 		return "", fmt.Errorf("mountvol %s /s 失败: %s", d, strings.TrimSpace(r.Stderr+r.Stdout))
 	}
-	if _, statErr := os.Stat(d + BS + "EFI"); statErr != nil {
-		_ = unmountESP(d)
+	if onMounted != nil {
+		onMounted(d)
+	}
+	if st, statErr := os.Stat(d + BS + "EFI"); statErr != nil || !st.IsDir() {
+		if unmountErr := unmountESP(d); unmountErr != nil {
+			return "", fmt.Errorf("挂载 %s 成功但找不到 EFI 目录（%v），且卸载失败: %v", d, statErr, unmountErr)
+		}
 		return "", fmt.Errorf("挂载 %s 成功但找不到 EFI 目录: %v", d, statErr)
+	}
+	if !winapi.IsEFISystemPartition(d) {
+		if unmountErr := unmountESP(d); unmountErr != nil {
+			return "", fmt.Errorf("挂载 %s 后校验发现不是 FAT/FAT32 的 EFI 系统分区，且卸载失败: %v", d, unmountErr)
+		}
+		return "", fmt.Errorf("挂载 %s 后校验发现不是 FAT/FAT32 的 EFI 系统分区", d)
 	}
 	if logf != nil {
 		logf("已挂载 EFI 系统分区到 %s", d)
@@ -43,7 +60,11 @@ func MountESP(logf func(string, ...any)) (string, error) {
 
 // unmountESP 卸载盘符。
 func unmountESP(d string) error {
-	r := winapi.Run("mountvol.exe", d, "/d")
+	exe, err := winapi.SystemExecutable("mountvol.exe")
+	if err != nil {
+		return err
+	}
+	r := winapi.Run(exe, d, "/d")
 	if r.ExitCode != 0 {
 		return fmt.Errorf("mountvol %s /d 失败: %s", d, strings.TrimSpace(r.Stderr+r.Stdout))
 	}

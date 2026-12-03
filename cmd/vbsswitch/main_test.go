@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,14 +62,20 @@ func TestSamePath(t *testing.T) {
 
 func TestNewLogPathAvoidsCollision(t *testing.T) {
 	base := t.TempDir()
-	p1 := newLogPath(base)
+	p1, err := newLogPath(base)
+	if err != nil {
+		t.Fatalf("生成日志路径失败: %v", err)
+	}
 	if err := os.MkdirAll(filepath.Dir(p1), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(p1, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	p2 := newLogPath(base)
+	p2, err := newLogPath(base)
+	if err != nil {
+		t.Fatalf("生成日志路径失败: %v", err)
+	}
 	if p1 == p2 {
 		t.Fatalf("已存在同名日志时应追加序号: %s", p1)
 	}
@@ -77,16 +84,21 @@ func TestNewLogPathAvoidsCollision(t *testing.T) {
 	}
 }
 
-func TestToShape(t *testing.T) {
-	zero := uint32(0)
+func TestNewLogPathReportsError(t *testing.T) {
+	base := t.TempDir()
+	if err := os.WriteFile(filepath.Join(base, "logs"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newLogPath(base); err == nil {
+		t.Fatalf("logs 路径被文件占用时应返回错误")
+	}
+}
+
+func fullState() *state.State {
 	s := &state.State{
 		OS: "Windows 11 Pro", Build: 26300, UBR: 10075, Firmware: "UEFI",
 		VBSKnown: true, VBSStatus: 2, VBSSource: "Win32_DeviceGuard",
 		SvcsRunning: []int{2},
-		Registry: []state.RegValue{
-			{Key: state.KeyDeviceGuard, Name: "EnableVirtualizationBasedSecurity", Exists: true, Dword: &zero},
-			{Key: state.KeyHVCI, Name: "Enabled", Exists: true, Dword: &zero},
-		},
 		BCD: state.BCDState{
 			Current: map[string]state.BCDValue{
 				"hypervisorlaunchtype": {Exists: true, Value: "off"},
@@ -95,6 +107,27 @@ func TestToShape(t *testing.T) {
 			BootMgr: map[string]state.BCDValue{"bootsequence": {Exists: false}},
 		},
 	}
+	zero := uint32(0)
+	for _, t := range state.WritableTargets() {
+		s.Registry = append(s.Registry, state.RegValue{Key: t.Key, Name: t.Name, Exists: false})
+	}
+	_ = zero
+	return s
+}
+
+func setDword(s *state.State, key, name string, v uint32) {
+	for i := range s.Registry {
+		if strings.EqualFold(s.Registry[i].Key, key) && strings.EqualFold(s.Registry[i].Name, name) {
+			s.Registry[i] = state.RegValue{Key: key, Name: name, Exists: true, Type: "REG_DWORD", RegType: 4, Dword: &v}
+			return
+		}
+	}
+}
+
+func TestToShape(t *testing.T) {
+	s := fullState()
+	setDword(s, state.KeyDeviceGuard, "EnableVirtualizationBasedSecurity", 0)
+	setDword(s, state.KeyHVCI, "Enabled", 0)
 	sh := toShape(s)
 	if sh.OS != s.OS || sh.VBSStatus != 2 || sh.HypervisorLaunch != "off" || sh.VSMLaunch != "<unset>" {
 		t.Fatalf("状态输出字段不符合预期: %+v", sh)
@@ -102,22 +135,17 @@ func TestToShape(t *testing.T) {
 	if !sh.HVCIRunning || sh.HVCIEnabled {
 		t.Fatalf("HVCI 字段不符合预期: %+v", sh)
 	}
+	if !sh.VBSConfigured || !sh.VBSKnown {
+		t.Fatalf("VBS 配置/已知字段不符合预期: %+v", sh)
+	}
 }
+
 func TestResolveBaseline(t *testing.T) {
 	if p, err := resolveBaseline(nil); err != nil || p != "" {
 		t.Fatalf("无记录时应返回空: %q %v", p, err)
 	}
 	dir := t.TempDir()
-	st := &state.State{
-		Registry: []state.RegValue{{Key: "k", Name: "n"}},
-		BCD: state.BCDState{
-			Current: map[string]state.BCDValue{
-				"hypervisorlaunchtype": {Exists: false},
-				"vsmlaunchtype":        {Exists: false},
-			},
-			BootMgr: map[string]state.BCDValue{"bootsequence": {Exists: false}},
-		},
-	}
+	st := fullState()
 	sn, err := state.NewSnapshot(st, state.KindPreDisable)
 	if err != nil {
 		t.Fatal(err)
@@ -145,9 +173,61 @@ func TestResolveBaseline(t *testing.T) {
 		t.Fatalf("不存在的快照应报错")
 	}
 }
+
 func TestLowIntegrityAdvice(t *testing.T) {
 	msg := lowIntegrityAdvice(`D:\code\VbsSwitch\dist\VbsSwitch.exe`)
 	if !strings.Contains(msg, "setintegritylevel High") || !strings.Contains(msg, "Low 完整性") {
 		t.Fatalf("低完整性提示应包含修复命令: %s", msg)
+	}
+}
+
+func TestValidateOptions(t *testing.T) {
+	if err := validateOptions(&options{jsonOut: true}); err == nil {
+		t.Fatalf("--json 不带 --check 应报错")
+	}
+	if err := validateOptions(&options{jsonOut: true, check: true}); err != nil {
+		t.Fatalf("--check --json 应合法: %v", err)
+	}
+	if err := validateOptions(&options{check: true}); err != nil {
+		t.Fatalf("普通参数应合法: %v", err)
+	}
+}
+
+func TestHasFlag(t *testing.T) {
+	if !hasFlag([]string{"-h", "--json"}, "json") {
+		t.Fatalf("-h --json 应检出 json")
+	}
+	if hasFlag([]string{"--check"}, "json") {
+		t.Fatalf("未出现 json 时不应检出")
+	}
+	if !hasFlag([]string{"--json=true"}, "json") {
+		t.Fatalf("等号形式应检出")
+	}
+}
+
+func TestFlagParsing(t *testing.T) {
+	opts := &options{}
+	fs, showVer := newFlagSet(opts)
+	if err := fs.Parse([]string{"--check", "--json"}); err != nil {
+		t.Fatalf("合法参数解析失败: %v", err)
+	}
+	if *showVer || !opts.check || !opts.jsonOut || fs.NArg() != 0 {
+		t.Fatalf("参数解析结果不符: showVer=%v opts=%+v narg=%d", *showVer, opts, fs.NArg())
+	}
+	if err := fs.Parse([]string{"pos", "--version"}); err != nil {
+		t.Fatalf("位置参数不应让 Parse 直接失败（由调用方统一拒绝）: %v", err)
+	}
+	if fs.NArg() != 2 {
+		t.Fatalf("位置参数应被 NArg 检出，实际 %d", fs.NArg())
+	}
+	fs2, _ := newFlagSet(&options{})
+	fs2.SetOutput(io.Discard)
+	if err := fs2.Parse([]string{"--bogus"}); err == nil {
+		t.Fatalf("未知参数应返回错误")
+	}
+	fs3, _ := newFlagSet(&options{})
+	fs3.SetOutput(io.Discard)
+	if err := fs3.Parse([]string{"-h"}); err == nil {
+		t.Fatalf("-h 应返回 flag.ErrHelp")
 	}
 }

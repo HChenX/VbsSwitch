@@ -10,7 +10,14 @@ var (
 	procCreateMutexW = kernel32.NewProc("CreateMutexW")
 )
 
-const errorAlreadyExists = 183
+const (
+	errorAlreadyExists = 183
+	errorAccessDenied  = 5
+)
+
+// ErrMutexAccessDenied 表示同名互斥体已存在但当前令牌无权打开它
+// （通常是另一个用户会话/账户正在运行本工具）。
+var ErrMutexAccessDenied = errors.New("互斥体已被其他用户占用，拒绝访问")
 
 // Mutex 是命名互斥体，用于保证同一时间只有一个实例在执行操作。
 type Mutex struct {
@@ -25,11 +32,13 @@ func AcquireMutex(name string) (m *Mutex, already bool, err error) {
 	}
 	r, _, errno := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(p)))
 	if r == 0 {
+		if e, ok := errno.(syscall.Errno); ok && uintptr(e) == errorAccessDenied {
+			return nil, false, ErrMutexAccessDenied
+		}
 		return nil, false, errors.New("CreateMutexW 失败: " + errno.Error())
 	}
 	m = &Mutex{handle: syscall.Handle(r)}
 	if e, ok := errno.(syscall.Errno); ok && uintptr(e) == errorAlreadyExists {
-		// 已存在的互斥体句柄由本进程持有，直接关闭即可；但需保留句柄用于后续 Close。
 		return m, true, nil
 	}
 	return m, false, nil

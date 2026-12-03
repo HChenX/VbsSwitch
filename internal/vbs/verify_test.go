@@ -3,6 +3,7 @@ package vbs
 import (
 	"testing"
 
+	"vbsswitch/internal/bcd"
 	"vbsswitch/internal/state"
 )
 
@@ -21,7 +22,6 @@ func TestVerifyPlanMatches(t *testing.T) {
 }
 
 func TestVerifyPlanPolicyZeroIsOK(t *testing.T) {
-	// 校验规则：策略值写成 0 后仍然存在，不应误判为未达成。
 	s := newState(0)
 	setDword(s, state.KeyPolicy, "EnableVirtualizationBasedSecurity", 0)
 	p := &Plan{Items: []Item{
@@ -35,13 +35,12 @@ func TestVerifyPlanPolicyZeroIsOK(t *testing.T) {
 }
 
 func TestVerifyPlanCleanupOnly(t *testing.T) {
-	// 校验规则：只清理遗留引导项的步骤不引入额外状态要求。
 	s := newState(0)
 	setDword(s, state.KeyDeviceGuard, "EnableVirtualizationBasedSecurity", 0)
 	s.BCD.Current["hypervisorlaunchtype"] = state.BCDValue{Exists: true, Value: "off"}
 	p := &Plan{Items: []Item{
 		{ID: "bcd.bootseq.clear", Action: ActBCDDelValue, Key: "{bootmgr}", Name: "bootsequence"},
-		{ID: "bcd.secconfig.delete", Action: ActBCDDelete, Key: "{SecGUID}"},
+		{ID: "bcd.secconfig.delete", Action: ActBCDDelete, Key: bcd.SecGUID},
 	}}
 	bad, _ := VerifyPlan(s, p)
 	if len(bad) != 0 {
@@ -79,17 +78,63 @@ func TestVerifyPlanPending(t *testing.T) {
 	}
 }
 
-func TestVerifyPlanSecConfigFields(t *testing.T) {
+func TestVerifyPlanSecConfigFieldsResolved(t *testing.T) {
 	s := newState(0)
-	s.BCD.SecConfig = state.SecEntry{Exists: true, Path: `\EFI\Microsoft\Boot\SecConfig.efi`}
+	s.BCD.SecConfig = state.SecEntry{Exists: true, Path: `\EFI\Microsoft\Boot\SecConfig.efi`, Device: "partition=X:"}
 	p := &Plan{Items: []Item{
-		{ID: "restore.secconfig.path", Action: ActBCDSet, Key: "{SecGUID}", Name: "path",
+		{ID: "restore.secconfig.path", Action: ActBCDSet, Key: bcd.SecGUID, Name: "path",
 			Value: `\EFI\Microsoft\Boot\SecConfig.efi`},
-		{ID: "restore.secconfig.device", Action: ActBCDSet, Key: "{SecGUID}", Name: "device", Value: "partition=X:"},
+		{ID: "restore.secconfig.device", Action: ActBCDSet, Key: bcd.SecGUID, Name: "device",
+			Value: "partition={{ESP}}:", Resolved: "partition=X:"},
 	}}
 	bad, _ := VerifyPlan(s, p)
-	if len(bad) != 1 {
+	if len(bad) != 0 {
+		t.Fatalf("占位符解析后应校验通过，实际: %v", bad)
+	}
+	// device 不一致时应只报 device。
+	s.BCD.SecConfig.Device = "partition=Y:"
+	bad, _ = VerifyPlan(s, p)
+	if len(bad) != 1 || bad[0] == "" {
 		t.Fatalf("应只报 device 不一致，实际: %v", bad)
+	}
+}
+
+func TestVerifyPlanUnresolvedPlaceholder(t *testing.T) {
+	s := newState(0)
+	s.BCD.SecConfig = state.SecEntry{Exists: true, Path: "p", Device: "partition=X:"}
+	p := &Plan{Items: []Item{
+		{ID: "restore.secconfig.device", Action: ActBCDSet, Key: bcd.SecGUID, Name: "device",
+			Value: "partition={{ESP}}:"},
+	}}
+	bad, _ := VerifyPlan(s, p)
+	if len(bad) == 0 {
+		t.Fatalf("未解析的占位符不能被当成匹配")
+	}
+}
+
+func TestVerifyPlanUnknownBCDEntry(t *testing.T) {
+	s := newState(0)
+	p := &Plan{Items: []Item{{ID: "x", Action: ActBCDSet, Key: "{unknown}", Name: "path", Value: "v"}}}
+	bad, _ := VerifyPlan(s, p)
+	if len(bad) == 0 {
+		t.Fatalf("未知 BCD 条目必须报失败，不能静默按 SecConfig 处理")
+	}
+}
+
+func TestVerifyPlanRegWrite(t *testing.T) {
+	s := newState(0)
+	one := uint32(1)
+	s.Registry = append(s.Registry, state.RegValue{Key: state.KeyDeviceGuard, Name: "EnableVirtualizationBasedSecurity",
+		Exists: true, Type: "REG_DWORD", RegType: 4, Dword: &one})
+	want := state.RegValue{Key: state.KeyDeviceGuard, Name: "EnableVirtualizationBasedSecurity",
+		Exists: true, Type: "REG_DWORD", RegType: 4, Dword: &one}
+	if bad, _ := VerifyPlan(s, &Plan{Items: []Item{{ID: "r", Action: ActRegWrite, Key: want.Key, Name: want.Name, Reg: &want}}}); len(bad) != 0 {
+		t.Fatalf("值一致时 reg.write 不应报失败: %v", bad)
+	}
+	zero := uint32(0)
+	s.Registry[0].Dword = &zero
+	if bad, _ := VerifyPlan(s, &Plan{Items: []Item{{ID: "r", Action: ActRegWrite, Key: want.Key, Name: want.Name, Reg: &want}}}); len(bad) == 0 {
+		t.Fatalf("值不一致时 reg.write 应报失败")
 	}
 }
 

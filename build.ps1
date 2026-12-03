@@ -8,12 +8,13 @@ param(
 $ErrorActionPreference = "Stop"
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 
+# 固定 Go 版本，保证同环境可复现构建。
 $GoVersion = "1.27.4"
+$GoDownload = "go$GoVersion.windows-amd64.zip"
 $root  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dist  = Join-Path $root "dist"
 $tool  = Join-Path $root ".toolchain"
 $zip   = Join-Path $tool "go.zip"
-$zipName = "go$GoVersion.windows-amd64.zip"
 $minZipBytes = 50MB
 
 function Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
@@ -23,56 +24,59 @@ function Get-GoVersionInfo($exe) {
     try {
         $out = & $exe version 2>&1
         if ($LASTEXITCODE -ne 0) { return $null }
-        $m = [regex]::Match("$out", 'go(\d+)\.(\d+)')
+        $m = [regex]::Match("$out", 'go(\d+)\.(\d+)(?:\.(\d+))?')
         if (-not $m.Success) { return $null }
-        return @{ Major = [int]$m.Groups[1].Value; Minor = [int]$m.Groups[2].Value; Text = "$out".Trim() }
+        $patch = 0
+        if ($m.Groups[3].Success) { $patch = [int]$m.Groups[3].Value }
+        return @{
+            Major = [int]$m.Groups[1].Value
+            Minor = [int]$m.Groups[2].Value
+            Patch = $patch
+            Text  = "$out".Trim()
+        }
     } catch { return $null }
 }
 
-function Test-VersionAtLeast($info, $major, $minor) {
+function Test-ExactVersion($info) {
     if ($null -eq $info) { return $false }
-    if ($info.Major -gt $major) { return $true }
-    if ($info.Major -lt $major) { return $false }
-    return $info.Minor -ge $minor
+    return ($info.Major -eq 1 -and "$($info.Major).$($info.Minor).$($info.Patch)" -eq $GoVersion)
 }
 
-# ---------- 读取 go.mod 要求的最低 Go 版本 ----------
+# 读取 go.mod 要求的最低 Go 版本。
 $goModPath = Join-Path $root "go.mod"
 if (-not (Test-Path $goModPath)) { Fail "找不到 go.mod" }
 $goMod = Get-Content $goModPath -Raw
 $m = [regex]::Match($goMod, '(?m)^go\s+(\d+)\.(\d+)')
 if (-not $m.Success) { Fail "go.mod 中没有 go 指令" }
-$minMajor = [int]$m.Groups[1].Value
-$minMinor = [int]$m.Groups[2].Value
+$minVersion = "$($m.Groups[1].Value).$($m.Groups[2].Value)"
 
-# ---------- 1. 找可用的 Go ----------
+# 1. 选择 Go：优先 PATH 中与固定版本完全一致的 go，其次项目内工具链，最后下载。
 $goExe = $null
 $cmd = Get-Command go -ErrorAction SilentlyContinue
 if ($cmd) {
     $info = Get-GoVersionInfo $cmd.Source
-    if (Test-VersionAtLeast $info $minMajor $minMinor) {
+    if (Test-ExactVersion $info) {
         $goExe = $cmd.Source
         Write-Host "    使用 PATH 中的 Go: $($info.Text)"
     } else {
-        Write-Host "    PATH 中的 Go 版本不满足 go.mod 要求（需要 $minMajor.$minMinor+），改用项目内工具链" -ForegroundColor Yellow
+        Write-Host "    PATH 中的 Go 与固定版本 $GoVersion 不一致，改用项目内工具链" -ForegroundColor Yellow
     }
 }
 if (-not $goExe) {
     $cand = Join-Path $tool "go\bin\go.exe"
     if (Test-Path $cand) {
-        $info = Get-GoVersionInfo $cand
-        if ($null -ne $info -and $info.Text -like "*go$GoVersion*") {
+        if (Test-ExactVersion (Get-GoVersionInfo $cand)) {
             $goExe = $cand
         } else {
-            Write-Host "    项目内工具链不可用或版本不符，准备重新下载" -ForegroundColor Yellow
+            Write-Host "    项目内工具链版本不符，准备重新下载" -ForegroundColor Yellow
             Remove-Item (Join-Path $tool "go") -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 }
 
-# ---------- 2. 准备并校验工具链压缩包 ----------
+# 2. 准备并校验工具链压缩包。
 if (-not $goExe) {
-    Step "未找到可用 Go，准备下载 $zipName（约 75 MB，仅解压到 .toolchain，不修改系统环境）"
+    Step "未找到 Go $GoVersion，准备下载 $GoDownload（仅解压到 .toolchain，不修改系统环境）"
     New-Item -ItemType Directory -Path $tool -Force | Out-Null
 
     $needDownload = $true
@@ -82,10 +86,10 @@ if (-not $goExe) {
     }
     if ($needDownload) {
         $mirrors = @(
-            "https://go.dev/dl/$zipName",
-            "https://golang.google.cn/dl/$zipName",
-            "https://mirrors.aliyun.com/golang/$zipName",
-            "https://dl.google.com/go/$zipName"
+            "https://go.dev/dl/$GoDownload",
+            "https://golang.google.cn/dl/$GoDownload",
+            "https://mirrors.aliyun.com/golang/$GoDownload",
+            "https://dl.google.com/go/$GoDownload"
         )
         $ok = $false
         foreach ($u in $mirrors) {
@@ -97,23 +101,22 @@ if (-not $goExe) {
                 if ($len -ge $minZipBytes) { Write-Host ("    下载完成: {0:N0} 字节" -f $len); $ok = $true; break }
             }
         }
-        if (-not $ok) { Fail "下载失败：请手动下载 $zipName 放到 $zip 后重试" }
+        if (-not $ok) { Fail "下载失败：请手动下载 $GoDownload 放到 $zip 后重试" }
     }
 
-    # 无论新下载还是复用，都按官方清单校验（除非显式跳过）。
     if (-not $SkipHashCheck) {
         $sha = $null
         try {
             $json = Invoke-RestMethod "https://go.dev/dl/?mode=json" -TimeoutSec 30
             foreach ($rel in $json) {
                 foreach ($f in $rel.files) {
-                    if ($f.filename -eq $zipName) { $sha = $f.sha256; break }
+                    if ($f.filename -eq $GoDownload) { $sha = $f.sha256; break }
                 }
                 if ($sha) { break }
             }
         } catch { $sha = $null }
         if (-not $sha) {
-            Fail "无法获取 $zipName 的官方 SHA256。请检查网络，或使用 -SkipHashCheck 跳过校验。"
+            Fail "无法获取 $GoDownload 的官方 SHA256。请检查网络，或使用 -SkipHashCheck 跳过校验。"
         }
         $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
         if ($actual -ne $sha.ToLower()) {
@@ -135,8 +138,7 @@ if (-not $goExe) {
     }
     $goExe = Join-Path $tool "go\bin\go.exe"
     if (-not (Test-Path $goExe)) { Fail "解压后找不到 go.exe" }
-    $info = Get-GoVersionInfo $goExe
-    if ($null -eq $info -or $info.Text -notlike "*go$GoVersion*") {
+    if (-not (Test-ExactVersion (Get-GoVersionInfo $goExe))) {
         Remove-Item (Join-Path $tool "go") -Recurse -Force -ErrorAction SilentlyContinue
         Fail "工具链校验失败：解压后的 Go 不是 $GoVersion"
     }
@@ -148,8 +150,9 @@ $env:GOARCH = "amd64"
 $env:CGO_ENABLED = "0"
 
 Write-Host ("==> 使用 Go: " + (& $goExe version)) -ForegroundColor Cyan
+Write-Host "    go.mod 最低版本: $minVersion"
 
-# ---------- 3. vet / test / build ----------
+# 3. vet / test / build。
 Push-Location $root
 try {
     Step "go vet"
@@ -165,12 +168,29 @@ try {
     Step "go build"
     New-Item -ItemType Directory -Path $dist -Force | Out-Null
     $out = Join-Path $dist "VbsSwitch.exe"
-    & $goExe build -trimpath -ldflags "-s -w" -o $out ./cmd/vbsswitch
+    if (Test-Path $out) {
+        try {
+            $probe = [System.IO.File]::Open($out, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+            $probe.Close()
+        } catch {
+            Fail "无法覆盖现有 $out（$($_.Exception.Message)）。现有产物可能带 High 完整性标签，请在普通管理员控制台运行 build.ps1 重新构建。"
+        }
+    }
+    & $goExe build -trimpath -buildvcs=false -ldflags "-s -w" -o $out ./cmd/vbsswitch
     if ($LASTEXITCODE -ne 0) { Fail "构建失败" }
 
+    $wantVer = $null
+    $verMatch = [regex]::Match((Get-Content (Join-Path $root "cmd\vbsswitch\main.go") -Raw), 'appVer\s*=\s*"([^"]+)"')
+    if ($verMatch.Success) { $wantVer = $verMatch.Groups[1].Value }
+    $gotVer = ((& $out --version) -join "").Trim()
+    if ($wantVer -and ($gotVer -notmatch [regex]::Escape($wantVer))) {
+        Fail "产物版本与源码不一致：源码 $wantVer，产物 $gotVer"
+    }
+
     $fi = Get-Item $out
-    Write-Host ("构建成功: {0}  {1:N0} 字节" -f $fi.FullName, $fi.Length) -ForegroundColor Green
-    # 低完整性构建（沙箱/受限终端）会让产物继承 Low 完整性标签，Windows 会强制以 Low 权限运行。
+    Write-Host ("构建成功: {0}  {1:N0} 字节  版本: {2}" -f $fi.FullName, $fi.Length, $gotVer) -ForegroundColor Green
+
+    # 低完整性构建会让产物继承 Low 标签，Windows 会强制以 Low 权限运行。
     $groups = (& whoami /groups) -join [Environment]::NewLine
     if ($groups -match 'Mandatory Label\\Low') {
         Write-Host "    警告: 当前构建进程处于 Low 完整性，产物会带 Low 标签，运行时会被 Windows 降权。" -ForegroundColor Yellow
@@ -182,9 +202,9 @@ try {
         if ($icaclsExit -eq 0) {
             Write-Host "    已将 exe 完整性标签设为 High" -ForegroundColor Yellow
         } else {
-            Write-Host "    无法自动修正完整性标签。请在普通管理员控制台执行下列之一：" -ForegroundColor Yellow
-        Write-Host "      icacls $out /setintegritylevel High" -ForegroundColor Yellow
-        Write-Host "      或重新从 High 控制台构建（产物会继承 High 标签）" -ForegroundColor Yellow
+            Write-Host "    无法自动修正完整性标签。请在普通管理员控制台执行：" -ForegroundColor Yellow
+            Write-Host "      icacls $out /setintegritylevel High" -ForegroundColor Yellow
+            Write-Host "      或从 High 控制台重新构建（产物会继承 High 标签）" -ForegroundColor Yellow
         }
     }
 } finally {

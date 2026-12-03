@@ -39,7 +39,11 @@ type Result struct {
 
 // runner 可被测试替换，便于覆盖错误路径。
 var runner = func(args ...string) Result {
-	r := winapi.RunTimeout(winapi.DefaultTimeout, "bcdedit.exe", args...)
+	exe, err := winapi.SystemExecutable("bcdedit.exe")
+	if err != nil {
+		return Result{Err: err, ExitCode: -1}
+	}
+	r := winapi.RunTimeout(winapi.DefaultTimeout, exe, args...)
 	return Result{Raw: r.Stdout, Stderr: r.Stderr, ExitCode: r.ExitCode, Err: r.Err, TimedOut: r.TimedOut}
 }
 
@@ -221,6 +225,6 @@ func Value(entry, name string) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	v, ok := m[name]
+	v, ok := m[strings.ToLower(name)]
 	return v, ok, nil
 }

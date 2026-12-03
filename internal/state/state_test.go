@@ -19,7 +19,7 @@ func st() *State {
 }
 
 func stDword(s *State, key, name string, v uint32) {
-	s.Registry = append(s.Registry, RegValue{Key: key, Name: name, Exists: true, Type: "REG_DWORD", Dword: &v})
+	s.Registry = append(s.Registry, RegValue{Key: key, Name: name, Exists: true, Type: "REG_DWORD", RegType: 4, Dword: &v})
 }
 
 func TestWritableTargetsIsSubsetOfDefaults(t *testing.T) {
@@ -38,6 +38,9 @@ func TestWritableTargetsIsSubsetOfDefaults(t *testing.T) {
 		if !defaults[w.Key+"|"+w.Name] {
 			t.Fatalf("可写目标必须也在采集集合中: %s\\%s", w.Key, w.Name)
 		}
+		if !IsWritableTarget(w.Key, w.Name) {
+			t.Fatalf("IsWritableTarget 应识别可写目标: %s\\%s", w.Key, w.Name)
+		}
 	}
 	for _, name := range []string{"ConfigureSystemGuardLaunch", "MachineIdentityIsolation", "HVCIMATRequired", "RequirePlatformSecurityFeatures"} {
 		for _, w := range writable {
@@ -45,6 +48,31 @@ func TestWritableTargetsIsSubsetOfDefaults(t *testing.T) {
 				t.Fatalf("只读诊断值不应出现在可写集合: %s", name)
 			}
 		}
+	}
+}
+
+func TestPolicySwitchSemantics(t *testing.T) {
+	cases := []struct {
+		name string
+		val  uint32
+		want bool
+	}{
+		{"EnableVirtualizationBasedSecurity", 0, false},
+		{"EnableVirtualizationBasedSecurity", 1, true},
+		{"HypervisorEnforcedCodeIntegrity", 0, false},
+		{"HypervisorEnforcedCodeIntegrity", 1, true},
+		{"HypervisorEnforcedCodeIntegrity", 2, true},
+		{"HypervisorEnforcedCodeIntegrity", 3, false},
+		{"LsaCfgFlags", 2, true},
+		{"LsaCfgFlags", 3, false},
+	}
+	for _, c := range cases {
+		if got := PolicySwitchEnabled(c.name, c.val); got != c.want {
+			t.Fatalf("PolicySwitchEnabled(%s,%d)=%v, 期望 %v", c.name, c.val, got, c.want)
+		}
+	}
+	if !PolicyValueNotConfigured("LsaCfgFlags", 3) || PolicyValueNotConfigured("LsaCfgFlags", 1) {
+		t.Fatalf("PolicyValueNotConfigured 判断错误")
 	}
 }
 
@@ -57,6 +85,11 @@ func TestPolicySwitchesEnabled(t *testing.T) {
 	if !s.PolicySwitchesEnabled() {
 		t.Fatalf("策略开关为 1 时应为 true")
 	}
+	s3 := st()
+	stDword(s3, KeyPolicy, "HypervisorEnforcedCodeIntegrity", 3)
+	if s3.PolicySwitchesEnabled() {
+		t.Fatalf("未配置(3)不应视为启用")
+	}
 	s2 := st()
 	stDword(s2, KeyPolicy, "ConfigureSystemGuardLaunch", 1)
 	stDword(s2, KeyPolicy, "MachineIdentityIsolation", 2)
@@ -65,41 +98,27 @@ func TestPolicySwitchesEnabled(t *testing.T) {
 	if s2.PolicySwitchesEnabled() {
 		t.Fatalf("模式/只读策略值不应触发关闭流程")
 	}
-	s3 := st()
-	stDword(s3, KeyPolicy, "LsaCfgFlags", 0)
-	if s3.PolicySwitchesEnabled() {
-		t.Fatalf("策略开关为 0 时不应视为启用")
-	}
 }
 
-func TestLockKinds(t *testing.T) {
-	cases := []struct {
-		name  string
-		setup func(*State)
-		want  []string
-	}{
-		{"none", func(s *State) {}, nil},
-		{"cg-local", func(s *State) { stDword(s, KeyLsa, "LsaCfgFlags", 1) }, []string{"Credential Guard"}},
-		{"cg-policy", func(s *State) { stDword(s, KeyPolicy, "LsaCfgFlags", 1) }, []string{"Credential Guard"}},
-		{"hvci", func(s *State) { stDword(s, KeyHVCI, "Locked", 1) }, []string{"内存完整性"}},
-		{"hvci-policy", func(s *State) { stDword(s, KeyPolicy, "HypervisorEnforcedCodeIntegrity", 1) }, []string{"内存完整性"}},
-		{"vbs", func(s *State) { stDword(s, KeyDeviceGuard, "Locked", 1) }, []string{"VBS"}},
+func TestVBSConfigured(t *testing.T) {
+	s := st()
+	s.VBSStatus = 0
+	if s.VBSConfigured() {
+		t.Fatalf("未启用/未配置时不应为 true")
 	}
-	for _, c := range cases {
-		s := st()
-		c.setup(s)
-		got := s.LockKinds()
-		if len(got) != len(c.want) {
-			t.Fatalf("%s: LockKinds = %v, 期望 %v", c.name, got, c.want)
-		}
-		for i := range got {
-			if got[i] != c.want[i] {
-				t.Fatalf("%s: LockKinds = %v, 期望 %v", c.name, got, c.want)
-			}
-		}
-		if s.UEFILocked() != (len(c.want) > 0) {
-			t.Fatalf("%s: UEFILocked 与 LockKinds 不一致", c.name)
-		}
+	s.VBSStatus = 1
+	if !s.VBSConfigured() {
+		t.Fatalf("VBSStatus=1（已配置未运行）应为 true")
+	}
+	s2 := st()
+	stDword(s2, KeyDeviceGuard, "EnableVirtualizationBasedSecurity", 1)
+	if !s2.VBSConfigured() {
+		t.Fatalf("本地总开关为 1 时应为 true")
+	}
+	s3 := st()
+	s3.SvcsConfigured = []int{2}
+	if !s3.VBSConfigured() {
+		t.Fatalf("WMI 已配置场景非空时应为 true")
 	}
 }
 
@@ -147,6 +166,11 @@ func TestCredGuardEnabled(t *testing.T) {
 	if !s2.CredGuardEnabled() {
 		t.Fatalf("LsaCfgFlags=2 时应算启用")
 	}
+	s2b := st()
+	stDword(s2b, KeyPolicy, "LsaCfgFlags", 3)
+	if s2b.CredGuardEnabled() {
+		t.Fatalf("策略 LsaCfgFlags=3（未配置）不应算启用")
+	}
 	s3 := st()
 	s3.SvcsRunning = []int{1}
 	if !s3.CredGuardEnabled() {
@@ -154,14 +178,70 @@ func TestCredGuardEnabled(t *testing.T) {
 	}
 }
 
-func TestRebootedSince(t *testing.T) {
-	now := time.Now().Format(time.RFC3339)
-	if RebootedSince(&RunRecord{UpdatedAt: now}) {
-		t.Fatalf("刚写入的记录不应判定为已重启（除非开机时长 <= 0）")
+func TestLockKinds(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(*State)
+		want  []string
+	}{
+		{"none", func(s *State) {}, nil},
+		{"cg-local", func(s *State) { stDword(s, KeyLsa, "LsaCfgFlags", 1) }, []string{"Credential Guard"}},
+		{"cg-policy", func(s *State) { stDword(s, KeyPolicy, "LsaCfgFlags", 1) }, []string{"Credential Guard"}},
+		{"hvci", func(s *State) { stDword(s, KeyHVCI, "Locked", 1) }, []string{"内存完整性"}},
+		{"hvci-policy", func(s *State) { stDword(s, KeyPolicy, "HypervisorEnforcedCodeIntegrity", 1) }, []string{"内存完整性"}},
+		{"vbs", func(s *State) { stDword(s, KeyDeviceGuard, "Locked", 1) }, []string{"VBS"}},
 	}
-	old := time.Now().Add(-365 * 24 * time.Hour).Format(time.RFC3339)
-	if !RebootedSince(&RunRecord{UpdatedAt: old}) {
-		t.Fatalf("一年前的记录应判定为已重启")
+	for _, c := range cases {
+		s := st()
+		c.setup(s)
+		got := s.LockKinds()
+		if len(got) != len(c.want) {
+			t.Fatalf("%s: LockKinds = %v, 期望 %v", c.name, got, c.want)
+		}
+		for i := range got {
+			if got[i] != c.want[i] {
+				t.Fatalf("%s: LockKinds = %v, 期望 %v", c.name, got, c.want)
+			}
+		}
+		if s.UEFILocked() != (len(c.want) > 0) {
+			t.Fatalf("%s: UEFILocked 与 LockKinds 不一致", c.name)
+		}
+	}
+}
+
+func TestFormatOSName(t *testing.T) {
+	cases := []struct {
+		product, display, edition string
+		build                     int
+		want                      string
+	}{
+		{"Windows 10 Pro", "26H2", "Professional", 26300, "Windows 11 Pro 26H2"},
+		{"Windows 10 Pro", "", "Professional", 0, "Windows 10 Pro"},
+		{"Windows 10 Pro", "22H2", "Professional", 19045, "Windows 10 Pro 22H2"},
+		{"Windows Server 2025 Datacenter", "", "ServerDatacenter", 26300, "Windows Server 2025 Datacenter"},
+	}
+	for _, c := range cases {
+		if got := formatOSName(c.product, c.display, c.edition, c.build); got != c.want {
+			t.Fatalf("formatOSName(%q,%q,%q,%d)=%q, 期望 %q", c.product, c.display, c.edition, c.build, got, c.want)
+		}
+	}
+}
+
+func TestRebootedSince(t *testing.T) {
+	old := func() { uptimeSeconds = func() int64 { return 3600 } }
+	defer func() { uptimeSeconds = func() int64 { return 0 } }()
+	old()
+	now := time.Now()
+	fresh := &RunRecord{UpdatedAt: now.Format(time.RFC3339), UptimeSeconds: 3600}
+	if RebootedSince(fresh) {
+		t.Fatalf("同一启动周期内不应判定为已重启")
+	}
+	prevBoot := &RunRecord{
+		UpdatedAt:     now.Format(time.RFC3339),
+		UptimeSeconds: 7200,
+	}
+	if !RebootedSince(prevBoot) {
+		t.Fatalf("记录中的运行时长明显大于当前运行时长时应判定为已重启")
 	}
 	if RebootedSince(nil) {
 		t.Fatalf("nil 记录应返回 false")

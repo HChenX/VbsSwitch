@@ -1,9 +1,12 @@
 package vbs
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,12 +24,14 @@ type Env struct {
 	BackupDir  string
 	OnProgress func() // 关键进度落盘回调，可为 nil
 
-	mu         sync.Mutex
-	espLetter  string
-	espKnown   bool
-	espHadFile bool
-	espBackup  string
-	espCreated bool
+	mu              sync.Mutex
+	espLetter       string
+	espKnown        bool
+	espHadFile      bool
+	espBackup       string
+	espCreated      bool
+	unmountErr      error
+	rollbackFailure []string
 }
 
 // ApplyESPPlan 应用计划携带的 ESP 原始状态（来自上一次已完成的执行记录）。
@@ -60,7 +65,27 @@ func (e *Env) ESPLetter() string {
 	return e.espLetter
 }
 
-// ReleaseESP 兜底卸载 ESP。任何退出路径（包括 Ctrl+C 处理）都可安全调用。
+// UnmountError 返回最近一次卸载 ESP 的错误（成功或未尝试为 nil）。
+func (e *Env) UnmountError() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.unmountErr
+}
+
+// RollbackFailures 返回回滚失败项（需要人工处理）。
+func (e *Env) RollbackFailures() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]string(nil), e.rollbackFailure...)
+}
+
+func (e *Env) recordRollbackFailure(msg string) {
+	e.mu.Lock()
+	e.rollbackFailure = append(e.rollbackFailure, msg)
+	e.mu.Unlock()
+}
+
+// ReleaseESP 兜底卸载 ESP。任何退出路径（包括中断处理）都可安全调用。
 func (e *Env) ReleaseESP() {
 	e.mu.Lock()
 	d := e.espLetter
@@ -69,7 +94,9 @@ func (e *Env) ReleaseESP() {
 		return
 	}
 	if err := unmountESP(d); err != nil {
-		// 保留盘符，调用方会把残留挂载写进执行记录，下次启动自动重试。
+		e.mu.Lock()
+		e.unmountErr = err
+		e.mu.Unlock()
 		e.Log.Warn("卸载 %s 失败: %v", d, err)
 		return
 	}
@@ -78,7 +105,16 @@ func (e *Env) ReleaseESP() {
 	if e.espLetter == d {
 		e.espLetter = ""
 	}
+	e.unmountErr = nil
 	e.mu.Unlock()
+}
+
+// unmountCurrent 卸载当前登记的 ESP；失败时记录错误并保留盘符。
+func (e *Env) unmountCurrent() error {
+	e.ReleaseESP()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.unmountErr
 }
 
 func (e *Env) progress() {
@@ -87,7 +123,15 @@ func (e *Env) progress() {
 	}
 }
 
-// Execute 顺序执行计划；任一步失败会逆序回滚已完成的步骤。
+// resolveItemValue 把计划中的 {{ESP}} 占位符替换为当次 ESP 盘符（不含冒号）。
+func resolveItemValue(value, espLetter string) string {
+	return strings.ReplaceAll(value, "{{ESP}}", strings.TrimSuffix(espLetter, ":"))
+}
+
+// applyItem 可被测试替换，用于覆盖执行与回滚路径。
+var applyItem = runItem
+
+// Execute 顺序执行计划；任一步失败会先撤销失败步骤自身可能的部分写入，再逆序回滚已完成的步骤。
 func Execute(p *Plan, env *Env) error {
 	if p == nil || len(p.Items) == 0 {
 		env.Log.Info("计划为空，不执行任何改动")
@@ -97,23 +141,25 @@ func Execute(p *Plan, env *Env) error {
 	defer env.ReleaseESP()
 
 	executed := make([]Item, 0, len(p.Items))
-	for i, it := range p.Items {
+	for i := range p.Items {
+		it := &p.Items[i]
 		env.Log.Info("[%d/%d] %s — %s", i+1, len(p.Items), it.ID, it.Title)
 		if it.Detail != "" {
 			env.Log.Detail("       %s", it.Detail)
 		}
-		if err := runItem(it, env); err != nil {
+		if err := applyItem(it, env); err != nil {
 			env.Log.Error("步骤失败: %s — %v", it.ID, err)
+			rollbackFailedStep(it, env)
 			rollback(executed, env)
 			env.ReleaseESP()
 			return fmt.Errorf("%s 失败: %w", it.ID, err)
 		}
-		executed = append(executed, it)
+		executed = append(executed, *it)
 	}
 	return nil
 }
 
-func runItem(it Item, env *Env) error {
+func runItem(it *Item, env *Env) error {
 	switch it.Action {
 	case ActRegSet:
 		n, err := strconv.ParseUint(strings.TrimSpace(it.Value), 10, 32)
@@ -124,14 +170,24 @@ func runItem(it Item, env *Env) error {
 		if err := winapi.HKLMWriteDword(it.Key, it.Name, uint32(n)); err != nil {
 			return err
 		}
+		it.Resolved = num(uint32(n))
 		return verifyRegDword(it.Key, it.Name, uint32(n))
+
+	case ActRegWrite:
+		if it.Reg == nil {
+			return fmt.Errorf("reg.write 缺少目标值")
+		}
+		env.Log.Detail("reg write HKLM%s /v %s (type %d, exists=%v)", BS+it.Key, it.Name, it.Reg.EffectiveType(), it.Reg.Exists)
+		if err := writeRegValue(*it.Reg); err != nil {
+			return err
+		}
+		return verifyRegValue(*it.Reg)
 
 	case ActRegDel:
 		env.Log.Detail("reg delete HKLM%s /v %s /f", BS+it.Key, it.Name)
 		if err := winapi.HKLMDeleteValue(it.Key, it.Name); err != nil {
 			return err
 		}
-		deleteKeyIfEmpty(it.Key)
 		v, err := winapi.HKLMRead(it.Key, it.Name)
 		if err != nil {
 			return err
@@ -142,11 +198,12 @@ func runItem(it Item, env *Env) error {
 		return nil
 
 	case ActBCDSet:
-		val := strings.ReplaceAll(it.Value, "{{ESP}}", strings.TrimSuffix(env.ESPLetter(), ":"))
+		val := resolveItemValue(it.Value, env.ESPLetter())
 		env.Log.Detail("bcdedit /set %s %s %s", it.Key, it.Name, val)
 		if err := bcd.Set(it.Key, it.Name, val); err != nil {
 			return err
 		}
+		it.Resolved = strings.TrimSpace(val)
 		got, ok, err := bcd.Value(it.Key, it.Name)
 		if err != nil {
 			return fmt.Errorf("回读 BCD 失败: %w", err)
@@ -173,6 +230,7 @@ func runItem(it Item, env *Env) error {
 		if err := bcd.Create(it.Key, it.Name, it.Value); err != nil {
 			return err
 		}
+		it.Resolved = "created"
 		ok, err := bcd.Exists(it.Key)
 		if err != nil {
 			return fmt.Errorf("创建后读取引导项失败: %w", err)
@@ -187,18 +245,24 @@ func runItem(it Item, env *Env) error {
 		return bcd.Delete(it.Key)
 
 	case ActESPMount:
-		d, err := MountESP(func(f string, a ...any) { env.Log.Info(f, a...) })
+		d, err := MountESP(func(d string) {
+			env.mu.Lock()
+			env.espLetter = d
+			env.mu.Unlock()
+			env.progress()
+		}, func(f string, a ...any) { env.Log.Info(f, a...) })
 		if err != nil {
 			return err
 		}
 		env.mu.Lock()
 		env.espLetter = d
 		env.mu.Unlock()
-		env.progress()
 		return nil
 
 	case ActESPUnmount:
-		env.ReleaseESP()
+		if err := env.unmountCurrent(); err != nil {
+			env.Log.Warn("卸载 EFI 系统分区失败: %v", err)
+		}
 		return nil
 
 	case ActESPBackup:
@@ -243,6 +307,36 @@ func runItem(it Item, env *Env) error {
 	return fmt.Errorf("未知动作 %q", it.Action)
 }
 
+func writeRegValue(v state.RegValue) error {
+	if !v.Exists {
+		return winapi.HKLMDeleteValue(v.Key, v.Name)
+	}
+	typ, data := v.Encoded()
+	return winapi.HKLMWriteValue(v.Key, v.Name, typ, data)
+}
+
+func verifyRegValue(want state.RegValue) error {
+	got, err := winapi.HKLMRead(want.Key, want.Name)
+	if err != nil {
+		return err
+	}
+	cur := state.RegValue{Key: want.Key, Name: want.Name, Exists: got.Exists}
+	if got.Exists {
+		cur.RegType = got.Type
+		cur.Data = got.Data
+		if d, ok := got.Dword(); ok {
+			cur.Dword = &d
+		}
+		if s, ok := got.Str(); ok {
+			cur.Str = &s
+		}
+	}
+	if !cur.SameAs(want) {
+		return fmt.Errorf("写入后回读不一致: %s", want.Name)
+	}
+	return nil
+}
+
 func verifyRegDword(key, name string, want uint32) error {
 	v, err := winapi.HKLMRead(key, name)
 	if err != nil {
@@ -261,26 +355,41 @@ func verifyRegDword(key, name string, want uint32) error {
 	return nil
 }
 
-func deleteKeyIfEmpty(key string) {
-	names, err := winapi.HKLMEnumValueNames(key)
-	if err != nil || len(names) > 0 {
-		return
+// backupRecordUsable 判断执行记录中的 ESP 原始状态是否足以跳过备份。
+func backupRecordUsable(created bool, backup string) bool {
+	if created {
+		return true
 	}
-	_ = winapi.HKLMDeleteKey(key)
+	if backup == "" {
+		return false
+	}
+	st, err := os.Stat(backup)
+	return err == nil && !st.IsDir() && st.Size() > 0
 }
 
 // backupESPFile 在覆盖前备份 ESP 上已有的 SecConfig.efi。
+// 记录中已有原始状态时，只有在确认备份仍可用后才跳过重复备份。
 func backupESPFile(env *Env, rel string) error {
 	letter := env.ESPLetter()
 	if letter == "" {
 		return fmt.Errorf("未挂载 ESP")
 	}
 	env.mu.Lock()
-	known := env.espKnown
+	known, created, backup := env.espKnown, env.espCreated, env.espBackup
 	env.mu.Unlock()
 	if known {
-		env.Log.Info("沿用上次执行记录的 ESP 原始状态，跳过重复备份")
-		return nil
+		if backupRecordUsable(created, backup) {
+			if created {
+				env.Log.Info("沿用上次执行记录：ESP 上原本没有 SecConfig.efi，跳过备份")
+			} else {
+				env.Log.Info("沿用上次执行记录备份: %s", backup)
+			}
+			return nil
+		}
+		env.Log.Warn("执行记录中的 ESP 备份不可用，重新备份")
+		env.mu.Lock()
+		env.espKnown = false
+		env.mu.Unlock()
 	}
 	src := espJoin(letter, rel)
 	st, err := os.Stat(src)
@@ -306,6 +415,7 @@ func backupESPFile(env *Env, rel string) error {
 		return err
 	}
 	env.mu.Lock()
+	env.espKnown = true
 	env.espHadFile = true
 	env.espBackup = dst
 	env.mu.Unlock()
@@ -314,7 +424,7 @@ func backupESPFile(env *Env, rel string) error {
 	return nil
 }
 
-// copySecConfig 把系统目录中的 SecConfig.efi 复制到 ESP。
+// copySecConfig 把系统目录中的 SecConfig.efi 复制到 ESP；内容已一致时跳过复制。
 func copySecConfig(env *Env, rel string) error {
 	letter := env.ESPLetter()
 	if letter == "" {
@@ -337,20 +447,48 @@ func copySecConfig(env *Env, rel string) error {
 		return err
 	}
 	env.Log.Detail("copy %s -> %s", src, dst)
-	if err := copyFile(src, dst); err != nil {
-		return err
+	if sameFileContent(src, dst) {
+		env.Log.Info("ESP 上的 SecConfig.efi 已与系统文件一致，跳过复制")
+	} else {
+		if err := copyFile(src, dst); err != nil {
+			return err
+		}
+		env.Log.Info("已复制 SecConfig.efi 到 %s", dst)
 	}
 	env.mu.Lock()
 	if !env.espKnown {
 		env.espCreated = !env.espHadFile
 	}
 	env.mu.Unlock()
-	env.Log.Info("已复制 SecConfig.efi 到 %s", dst)
 	env.progress()
 	return nil
 }
 
+func sameFileContent(a, b string) bool {
+	sa, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	sb, err := os.Stat(b)
+	if err != nil || sa.Size() != sb.Size() || sa.IsDir() || sb.IsDir() {
+		return false
+	}
+	if sa.Size() > 32<<20 {
+		return false
+	}
+	ba, err := os.ReadFile(a)
+	if err != nil {
+		return false
+	}
+	bb, err := os.ReadFile(b)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(ba, bb)
+}
+
 // copyFile 先写临时文件、落盘后再替换目标文件。
+// 替换失败时保留原目标文件，避免丢失 ESP 上的原始内容。
 func copyFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
@@ -361,16 +499,22 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp := fmt.Sprintf("%s.tmp-%d", dst, os.Getpid())
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	recoverStaleBackups(dir, filepath.Base(dst))
+	removeStaleTemps(dir, filepath.Base(dst))
+	out, err := os.CreateTemp(dir, filepath.Base(dst)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	cleanup := func() { _ = out.Close(); _ = os.Remove(tmp) }
-	if _, err := out.ReadFrom(in); err != nil {
+	tmp := out.Name()
+	cleanup := func() {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+	}
+	if _, err := io.Copy(out, in); err != nil {
 		cleanup()
 		return err
 	}
@@ -386,23 +530,107 @@ func copyFile(src, dst string) error {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("复制校验失败: %s -> %s", src, dst)
 	}
-	// 优先用一次 rename 原子替换；目标只读时清除只读属性后重试；仍失败才降级为删除后重命名。
 	if err := os.Rename(tmp, dst); err == nil {
 		return nil
 	}
+	// 目标可能只读或被占用：先移到旁路文件，再改名；失败则恢复原文件。
 	_ = os.Chmod(dst, 0o666)
-	if err := os.Rename(tmp, dst); err == nil {
-		return nil
-	}
-	if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
-		_ = os.Remove(tmp)
-		return err
+	backup := dst + ".old-" + strconv.Itoa(os.Getpid())
+	moved := false
+	if _, statErr := os.Stat(dst); statErr == nil {
+		if err := os.Rename(dst, backup); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+		moved = true
 	}
 	if err := os.Rename(tmp, dst); err != nil {
+		if moved {
+			_ = os.Rename(backup, dst)
+		}
 		_ = os.Remove(tmp)
 		return err
 	}
+	if moved {
+		_ = os.Remove(backup)
+	}
 	return nil
+}
+
+// recoverStaleBackups 处理上次中断留下的 .old- 旁路文件：目标缺失时恢复最新一份，否则清理。
+func recoverStaleBackups(dir, base string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type oldFile struct {
+		path    string
+		modTime int64
+	}
+	var olds []oldFile
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if strings.HasPrefix(e.Name(), base+".old-") {
+			info, err := e.Info()
+			if err != nil {
+				continue
+			}
+			olds = append(olds, oldFile{path: filepath.Join(dir, e.Name()), modTime: info.ModTime().UnixNano()})
+		}
+	}
+	if len(olds) == 0 {
+		return
+	}
+	sort.Slice(olds, func(i, j int) bool { return olds[i].modTime > olds[j].modTime })
+	target := filepath.Join(dir, base)
+	if _, err := os.Stat(target); os.IsNotExist(err) {
+		_ = os.Rename(olds[0].path, target)
+		olds = olds[1:]
+	}
+	for _, o := range olds {
+		_ = os.Remove(o.path)
+	}
+}
+
+// removeStaleTemps 清理目标目录中本工具上次中断留下的临时文件。
+func removeStaleTemps(dir, base string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		n := e.Name()
+		if strings.HasPrefix(n, base+".tmp-") {
+			_ = os.Remove(filepath.Join(dir, n))
+		}
+	}
+}
+
+// rollbackFailedStep 尝试撤销失败步骤自身可能已经产生的部分写入。
+func rollbackFailedStep(it *Item, env *Env) {
+	switch it.Action {
+	case ActRegSet, ActRegWrite, ActRegDel, ActBCDSet, ActBCDDelValue:
+	case ActBCDCreate:
+		if it.Resolved != "created" {
+			return
+		}
+	default:
+		return
+	}
+	for _, undo := range it.Undo {
+		env.Log.Warn("回滚失败步骤的部分写入: %s", undo.Title)
+		undoCopy := undo
+		if err := applyItem(&undoCopy, env); err != nil {
+			msg := fmt.Sprintf("%s: %v", undo.Title, err)
+			env.Log.Error("回滚失败（需要人工处理）: %v", err)
+			env.recordRollbackFailure(msg)
+		}
+	}
 }
 
 // rollback 逆序撤销已完成的步骤。
@@ -419,8 +647,11 @@ func rollback(done []Item, env *Env) {
 		}
 		for _, undo := range it.Undo {
 			env.Log.Warn("回滚: %s", undo.Title)
-			if err := runItem(undo, env); err != nil {
+			undoCopy := undo
+			if err := applyItem(&undoCopy, env); err != nil {
+				msg := fmt.Sprintf("%s: %v", undo.Title, err)
 				env.Log.Error("回滚失败（需要人工处理）: %v", err)
+				env.recordRollbackFailure(msg)
 			}
 		}
 	}
@@ -474,26 +705,39 @@ func VerifyPlan(s *state.State, p *Plan) (bad []string, pending []string) {
 			if !ok || !v.Exists || v.Dword == nil || *v.Dword != uint32(want) {
 				addBad(it.ID, it.Name+" 不是 "+it.Value)
 			}
+		case ActRegWrite:
+			if it.Reg == nil {
+				addBad(it.ID, it.Name+" 缺少目标值")
+				continue
+			}
+			v, ok := s.Get(it.Key, it.Name)
+			if !ok || !v.SameAs(*it.Reg) {
+				addBad(it.ID, it.Name+" 与目标值不一致")
+			}
 		case ActRegDel:
 			if v, ok := s.Get(it.Key, it.Name); ok && v.Exists {
 				addBad(it.ID, it.Name+" 仍存在")
 			}
 		case ActBCDSet:
 			got, ok := bcdValue(s, it.Key, it.Name)
-			if !ok || !strings.EqualFold(strings.TrimSpace(got), strings.TrimSpace(it.Value)) {
-				addBad(it.ID, it.Name+" 不是 "+it.Value)
+			want := it.Resolved
+			if want == "" {
+				want = it.Value
+			}
+			if !ok || !strings.EqualFold(strings.TrimSpace(got), strings.TrimSpace(want)) {
+				addBad(it.ID, it.Name+" 不是 "+want)
 			}
 		case ActBCDDelValue:
 			if got, ok := bcdValue(s, it.Key, it.Name); ok && got != "" {
 				addBad(it.ID, it.Name+" 仍存在")
 			}
 		case ActBCDCreate:
-			if !s.BCD.SecConfig.Exists {
-				addBad(it.ID, "SecConfig 引导项不存在")
+			if !secEntryExists(s, it.Key) {
+				addBad(it.ID, "引导项 "+it.Key+" 不存在")
 			}
 		case ActBCDDelete:
-			if s.BCD.SecConfig.Exists {
-				addBad(it.ID, "SecConfig 引导项仍存在")
+			if secEntryExists(s, it.Key) {
+				addBad(it.ID, "引导项 "+it.Key+" 仍存在")
 			}
 		case ActESPMount, ActESPUnmount, ActESPBackup, ActESPCopy, ActESPDelete, ActESPRestore:
 			// ESP 文件状态不在 State 中，由执行器逐步校验。
@@ -508,6 +752,13 @@ func VerifyPlan(s *state.State, p *Plan) (bad []string, pending []string) {
 	return bad, pending
 }
 
+func secEntryExists(s *state.State, key string) bool {
+	if strings.EqualFold(key, bcd.SecGUID) {
+		return s.BCD.SecConfig.Exists
+	}
+	return false
+}
+
 func bcdValue(s *state.State, entry, name string) (string, bool) {
 	switch entry {
 	case "{current}":
@@ -516,19 +767,20 @@ func bcdValue(s *state.State, entry, name string) (string, bool) {
 	case "{bootmgr}":
 		v := s.BCD.BootMgr[name]
 		return v.Value, v.Exists
-	}
-	if !s.BCD.SecConfig.Exists {
-		return "", false
-	}
-	switch name {
-	case "path":
-		return s.BCD.SecConfig.Path, true
-	case "device":
-		return s.BCD.SecConfig.Device, true
-	case "loadoptions":
-		return s.BCD.SecConfig.LoadOptions, true
-	case "description":
-		return s.BCD.SecConfig.Description, true
+	case bcd.SecGUID:
+		if !s.BCD.SecConfig.Exists {
+			return "", false
+		}
+		switch name {
+		case "path":
+			return s.BCD.SecConfig.Path, s.BCD.SecConfig.FieldSet("path", s.BCD.SecConfig.Path, s.BCD.SecConfig.PathSet)
+		case "device":
+			return s.BCD.SecConfig.Device, s.BCD.SecConfig.FieldSet("device", s.BCD.SecConfig.Device, s.BCD.SecConfig.DeviceSet)
+		case "loadoptions":
+			return s.BCD.SecConfig.LoadOptions, s.BCD.SecConfig.FieldSet("loadoptions", s.BCD.SecConfig.LoadOptions, s.BCD.SecConfig.LoadOptionsSet)
+		case "description":
+			return s.BCD.SecConfig.Description, s.BCD.SecConfig.FieldSet("description", s.BCD.SecConfig.Description, s.BCD.SecConfig.DescriptionSet)
+		}
 	}
 	return "", false
 }

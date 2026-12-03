@@ -1,30 +1,54 @@
 package state
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-const braceGuid = "{0cb3b571-2f2e-4343-a879-d86a476d7215}"
+const testSecGUID = "{0cb3b571-2f2e-4343-a879-d86a476d7215}"
+
+// fullRegistry 返回包含全部可写目标的注册表快照（默认不存在）。
+func fullRegistry() []RegValue {
+	out := make([]RegValue, 0, len(WritableTargets()))
+	for _, t := range WritableTargets() {
+		out = append(out, RegValue{Key: t.Key, Name: t.Name, Exists: false})
+	}
+	return out
+}
+
+func setReg(vals []RegValue, key, name string, v RegValue) []RegValue {
+	for i := range vals {
+		if strings.EqualFold(vals[i].Key, key) && strings.EqualFold(vals[i].Name, name) {
+			v.Key, v.Name = key, name
+			vals[i] = v
+			return vals
+		}
+	}
+	v.Key, v.Name = key, name
+	return append(vals, v)
+}
 
 func sampleSnapshot() *Snapshot {
 	one := uint32(1)
+	reg := fullRegistry()
+	reg = setReg(reg, KeyDeviceGuard, "EnableVirtualizationBasedSecurity",
+		RegValue{Exists: true, Type: "REG_DWORD", RegType: 4, Dword: &one})
+	reg = setReg(reg, KeyLsa, "LsaCfgFlags", RegValue{Exists: false})
 	return &Snapshot{
 		Schema:    SchemaVersion,
 		CreatedAt: "2026-12-02T20:40:11+08:00",
 		Kind:      KindPreDisable,
 		Host:      HostInfo{Build: 26300},
-		Registry: []RegValue{
-			{Key: KeyDeviceGuard, Name: "EnableVirtualizationBasedSecurity", Exists: true, Type: "REG_DWORD", Dword: &one},
-			{Key: KeyLsa, Name: "LsaCfgFlags", Exists: false},
-		},
+		Registry:  reg,
 		BCD: BCDState{
 			Current: map[string]BCDValue{
 				"hypervisorlaunchtype": {Exists: false},
 				"vsmlaunchtype":        {Exists: true, Value: "Auto"},
 			},
-			BootMgr:   map[string]BCDValue{"bootsequence": {Exists: true, Value: braceGuid}},
+			BootMgr:   map[string]BCDValue{"bootsequence": {Exists: true, Value: testSecGUID}},
 			SecConfig: SecEntry{Exists: false},
 		},
 	}
@@ -32,7 +56,7 @@ func sampleSnapshot() *Snapshot {
 
 func findReg(vals []RegValue, key, name string) (RegValue, bool) {
 	for _, v := range vals {
-		if v.Key == key && v.Name == name {
+		if strings.EqualFold(v.Key, key) && strings.EqualFold(v.Name, name) {
 			return v, true
 		}
 	}
@@ -56,7 +80,7 @@ func TestSnapshotRoundTrip(t *testing.T) {
 	if !ok || !v.Exists || v.DwordOr(0) != 1 {
 		t.Fatalf("DWORD 值往返失败: %+v", v)
 	}
-	if b := got.BCD.BootMgr["bootsequence"]; !b.Exists || b.Value != braceGuid {
+	if b := got.BCD.BootMgr["bootsequence"]; !b.Exists || b.Value != testSecGUID {
 		t.Fatalf("BCD 往返失败: %+v", b)
 	}
 }
@@ -67,24 +91,98 @@ func TestNewSnapshotRejectsUnknownKind(t *testing.T) {
 	}
 }
 
-func TestLoadRejectsBadSchema(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "bad.json")
-	if err := os.WriteFile(path, []byte(`{"schema": 99, "kind": "pre-disable"}`), 0o644); err != nil {
-		t.Fatal(err)
+func TestLoadRejectsBadSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"bad-schema", `{"schema": 99, "kind": "pre-disable"}`},
+		{"bad-kind", `{"schema":1,"kind":"disable"}`},
+		{"no-created", `{"schema":1,"kind":"pre-disable"}`},
+		{"bad-created", `{"schema":1,"kind":"pre-disable","createdAt":"not-time"}`},
 	}
-	if _, err := LoadSnapshot(path); err == nil {
-		t.Fatalf("不支持的 schema 应报错")
+	for _, c := range cases {
+		path := filepath.Join(dir, c.name+".json")
+		if err := os.WriteFile(path, []byte(c.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadSnapshot(path); err == nil {
+			t.Fatalf("%s: 应拒绝", c.name)
+		}
 	}
 }
 
-func TestLoadRejectsInvalidKind(t *testing.T) {
-	body := `{"schema":1,"kind":"disable"}`
-	path := filepath.Join(t.TempDir(), "bad-kind.json")
-	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+func TestLoadRejectsIncompleteBCD(t *testing.T) {
+	dir := t.TempDir()
+	base := sampleSnapshot()
+	base.Registry = fullRegistry()
+	body, _ := json.Marshal(map[string]any{
+		"schema": 1, "kind": KindPreDisable, "createdAt": "2026-01-01T00:00:00Z",
+		"bcd":      map[string]any{"current": map[string]any{}, "bootmgr": map[string]any{}},
+		"registry": base.Registry,
+	})
+	path := filepath.Join(dir, "nobcd.json")
+	if err := os.WriteFile(path, body, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadSnapshot(path); err == nil {
-		t.Fatalf("kind 非快照类型时应拒绝")
+		t.Fatalf("缺少必需 BCD 键的快照应被拒绝")
+	}
+}
+
+func TestLoadRejectsEmptyRegistry(t *testing.T) {
+	dir := t.TempDir()
+	base := sampleSnapshot()
+	body, _ := json.Marshal(&Snapshot{Schema: 1, CreatedAt: "2026-01-01T00:00:00Z",
+		Kind: KindPreDisable, Registry: []RegValue{}, BCD: base.BCD})
+	path := filepath.Join(dir, "noreg.json")
+	if err := os.WriteFile(path, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadSnapshot(path); err == nil {
+		t.Fatalf("缺少注册表数据的快照应被拒绝")
+	}
+}
+
+func TestLoadRejectsDuplicateAndMissingTargets(t *testing.T) {
+	dir := t.TempDir()
+	base := sampleSnapshot()
+	dup := append([]RegValue{}, base.Registry...)
+	dup = append(dup, dup[0])
+	sn := *base
+	sn.Registry = dup
+	path := filepath.Join(dir, "dup.json")
+	b, _ := json.Marshal(&sn)
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadSnapshot(path); err == nil {
+		t.Fatalf("重复注册表项应被拒绝")
+	}
+	missing := []RegValue{{Key: KeyDeviceGuard, Name: "EnableVirtualizationBasedSecurity", Exists: false}}
+	sn.Registry = missing
+	path = filepath.Join(dir, "missing.json")
+	b, _ = json.Marshal(&sn)
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadSnapshot(path); err == nil {
+		t.Fatalf("缺少可还原注册表项应被拒绝")
+	}
+}
+
+func TestLoadRejectsSecConfigWithoutPath(t *testing.T) {
+	dir := t.TempDir()
+	sn := sampleSnapshot()
+	sn.BCD.SecConfig = SecEntry{Exists: true}
+	b, _ := json.Marshal(sn)
+	path := filepath.Join(dir, "sec-nopath.json")
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadSnapshot(path); err == nil {
+		t.Fatalf("SecConfig 缺少 path 应被拒绝")
 	}
 }
 
@@ -101,36 +199,48 @@ func TestLoadAcceptsPreRestore(t *testing.T) {
 	}
 }
 
-func TestLoadRejectsMissingBCD(t *testing.T) {
-	body := `{"schema":1,"kind":"pre-disable","createdAt":"2026-01-01T00:00:00Z","registry":[{"key":"k","name":"n","exists":false}]}`
-	path := filepath.Join(t.TempDir(), "nobcd.json")
-	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+func writeSnapshot(t *testing.T, dir, name string, sn *Snapshot) string {
+	t.Helper()
+	b, err := json.Marshal(sn)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadSnapshot(path); err == nil {
-		t.Fatalf("缺少 BCD 数据的快照应被拒绝")
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestLatestSnapshotPicksNewest(t *testing.T) {
+	dir := t.TempDir()
+	a := sampleSnapshot()
+	a.CreatedAt = "2026-01-01T00:00:00Z"
+	writeSnapshot(t, dir, "snapshot-20260101-000000-pre-disable.json", a)
+	b := sampleSnapshot()
+	b.CreatedAt = "2026-01-01T00:00:01Z"
+	writeSnapshot(t, dir, "snapshot-20260101-000001-pre-disable.json", b)
+	got, err := LatestSnapshot(dir)
+	if err != nil {
+		t.Fatalf("LatestSnapshot 失败: %v", err)
+	}
+	if filepath.Base(got) != "snapshot-20260101-000001-pre-disable.json" {
+		t.Fatalf("应选中较新的快照，实际 %s", got)
 	}
 }
 
-func TestLoadRejectsMissingBCDKeys(t *testing.T) {
-	body := `{"schema":1,"kind":"pre-disable","createdAt":"2026-01-01T00:00:00Z","bcd":{"current":{},"bootmgr":{},"secConfig":{"exists":false}},"registry":[{"key":"k","name":"n","exists":false}]}`
-	path := filepath.Join(t.TempDir(), "nokeys.json")
-	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
+func TestLatestSnapshotSameSecondSequence(t *testing.T) {
+	dir := t.TempDir()
+	a := sampleSnapshot()
+	writeSnapshot(t, dir, "snapshot-20260101-000000-pre-disable.json", a)
+	b := sampleSnapshot()
+	writeSnapshot(t, dir, "snapshot-20260101-000000-2-pre-disable.json", b)
+	got, err := LatestSnapshot(dir)
+	if err != nil {
+		t.Fatalf("LatestSnapshot 失败: %v", err)
 	}
-	if _, err := LoadSnapshot(path); err == nil {
-		t.Fatalf("缺少必需 BCD 键的快照应被拒绝")
-	}
-}
-
-func TestLoadRejectsEmptyRegistry(t *testing.T) {
-	body := `{"schema":1,"kind":"pre-disable","createdAt":"2026-01-01T00:00:00Z","bcd":{"current":{"hypervisorlaunchtype":{"exists":false},"vsmlaunchtype":{"exists":false}},"bootmgr":{"bootsequence":{"exists":false}},"secConfig":{"exists":false}}}`
-	path := filepath.Join(t.TempDir(), "noreg.json")
-	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := LoadSnapshot(path); err == nil {
-		t.Fatalf("缺少注册表数据的快照应被拒绝")
+	if filepath.Base(got) != "snapshot-20260101-000000-2-pre-disable.json" {
+		t.Fatalf("同秒序号更大的快照应更新，实际 %s", got)
 	}
 }
 
@@ -138,17 +248,34 @@ func TestLatestSnapshotIgnoresPreRestore(t *testing.T) {
 	dir := t.TempDir()
 	sn := sampleSnapshot()
 	sn.Kind = KindPreRestore
-	if _, err := SaveSnapshot(dir, sn); err != nil {
+	writeSnapshot(t, dir, "snapshot-20260101-000000-pre-restore.json", sn)
+	got, err := LatestSnapshot(dir)
+	if err != nil || got != "" {
+		t.Fatalf("默认还原不应选中 pre-restore 快照: %q %v", got, err)
+	}
+	writeSnapshot(t, dir, "snapshot-20260101-000000-pre-disable.json", sampleSnapshot())
+	if got, err := LatestSnapshot(dir); err != nil || got == "" {
+		t.Fatalf("应能找到 pre-disable 快照: %q %v", got, err)
+	}
+}
+
+func TestLatestSnapshotCorruptNewestIsError(t *testing.T) {
+	dir := t.TempDir()
+	writeSnapshot(t, dir, "snapshot-20260101-000000-pre-disable.json", sampleSnapshot())
+	writeSnapshot(t, dir, "snapshot-20260101-000001-pre-disable.json", sampleSnapshot())
+	path := filepath.Join(dir, "snapshot-20260101-000001-pre-disable.json")
+	if err := os.WriteFile(path, []byte("{broken"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if p := LatestSnapshot(dir); p != "" {
-		t.Fatalf("默认还原不应选中 pre-restore 快照，实际: %s", p)
+	if _, err := LatestSnapshot(dir); err == nil {
+		t.Fatalf("最新快照损坏时必须报错，不能静默回退")
 	}
-	if _, err := SaveSnapshot(dir, sampleSnapshot()); err != nil {
-		t.Fatal(err)
-	}
-	if p := LatestSnapshot(dir); p == "" {
-		t.Fatalf("应能找到 pre-disable 快照")
+}
+
+func TestLatestSnapshotMissingDir(t *testing.T) {
+	p, err := LatestSnapshot(filepath.Join(t.TempDir(), "nope"))
+	if err != nil || p != "" {
+		t.Fatalf("目录不存在时应返回空且无错误: %q %v", p, err)
 	}
 }
 
@@ -169,15 +296,146 @@ func TestSaveSnapshotAvoidsSameName(t *testing.T) {
 
 func TestRunRecord(t *testing.T) {
 	dir := t.TempDir()
-	if r := LoadRecord(dir); r != nil {
-		t.Fatalf("没有记录时应返回 nil")
+	if r, err := LoadRecord(dir); err != nil || r != nil {
+		t.Fatalf("没有记录时应返回 (nil,nil): %+v %v", r, err)
 	}
 	in := &RunRecord{StageA: true, Completed: true, ESPBackup: `D:\code\VbsSwitch\backup\x.bak`, ESPLetter: "X:"}
 	if err := SaveRecord(dir, in); err != nil {
 		t.Fatal(err)
 	}
-	r := LoadRecord(dir)
-	if r == nil || !r.StageA || !r.Completed || r.ESPLetter != "X:" || r.ESPBackup != in.ESPBackup {
+	r, err := LoadRecord(dir)
+	if err != nil {
+		t.Fatalf("读取记录失败: %v", err)
+	}
+	if r == nil || !r.StageA || !r.Completed || r.ESPLetter != "X:" || r.ESPBackup != in.ESPBackup || r.UptimeSeconds == 0 {
 		t.Fatalf("记录往返失败: %+v", r)
+	}
+}
+
+func TestLoadRecordCorruptIsError(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "runrecord.json"), []byte("{broken"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadRecord(dir); err == nil {
+		t.Fatalf("损坏的执行记录必须返回错误")
+	}
+	var bad RunRecord
+	bad.Schema = 99
+	b, _ := json.Marshal(&bad)
+	if err := os.WriteFile(filepath.Join(dir, "runrecord.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadRecord(dir); err == nil {
+		t.Fatalf("版本不符的执行记录必须返回错误")
+	}
+}
+
+func TestWriteAtomicConcurrent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "runrecord.json")
+	done := make(chan struct{})
+	for i := 0; i < 32; i++ {
+		i := i
+		go func() {
+			_ = WriteAtomic(path, []byte(strings.Repeat(string(rune('a'+i%26)), 100)))
+			done <- struct{}{}
+		}()
+	}
+	for i := 0; i < 32; i++ {
+		<-done
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) != 100 {
+		t.Fatalf("并发写后文件长度异常: %d", len(b))
+	}
+	for i := 1; i < len(b); i++ {
+		if b[i] != b[0] {
+			t.Fatalf("并发写产生了交错内容")
+		}
+	}
+}
+
+func TestCleanupTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	tmp := filepath.Join(dir, "runrecord.json.tmp-123")
+	if err := os.WriteFile(tmp, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(dir, "keep.json")
+	if err := os.WriteFile(keep, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if n := CleanupTempFiles(dir); n != 1 {
+		t.Fatalf("应清理 1 个临时文件，实际 %d", n)
+	}
+	if _, err := os.Stat(tmp); !os.IsNotExist(err) {
+		t.Fatalf("临时文件未删除")
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("正常文件不应被删除")
+	}
+}
+
+func TestSaveSnapshotSameSecondLatest(t *testing.T) {
+	dir := t.TempDir()
+	var paths []string
+	for i := 0; i < 4; i++ {
+		p, err := SaveSnapshot(dir, sampleSnapshot())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snapshotNamePattern.FindStringSubmatch(filepath.Base(p)) == nil {
+			t.Fatalf("快照文件名不符合命名规则: %s", p)
+		}
+		paths = append(paths, p)
+	}
+	got, err := LatestSnapshot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != paths[len(paths)-1] {
+		t.Fatalf("应选择最后写入的快照: got=%s want=%s", filepath.Base(got), filepath.Base(paths[len(paths)-1]))
+	}
+}
+
+func TestLatestSnapshotLegacySequenceName(t *testing.T) {
+	dir := t.TempDir()
+	writeSnapshot(t, dir, "snapshot-20260101-000000-pre-disable.json", sampleSnapshot())
+	writeSnapshot(t, dir, "snapshot-20260101-000000-pre-disable-2.json", sampleSnapshot())
+	got, err := LatestSnapshot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Base(got) != "snapshot-20260101-000000-pre-disable-2.json" {
+		t.Fatalf("旧格式序号快照应可识别且序号更大者更新，实际 %s", filepath.Base(got))
+	}
+	// 只剩带序号文件时也必须能识别。
+	dir2 := t.TempDir()
+	writeSnapshot(t, dir2, "snapshot-20260101-000000-2-pre-disable.json", sampleSnapshot())
+	got, err = LatestSnapshot(dir2)
+	if err != nil || got == "" {
+		t.Fatalf("只有带序号快照时应能找到: %q %v", got, err)
+	}
+}
+
+func TestSaveRecordDoesNotMutateCaller(t *testing.T) {
+	dir := t.TempDir()
+	in := &RunRecord{StageA: true}
+	if err := SaveRecord(dir, in); err != nil {
+		t.Fatal(err)
+	}
+	if in.Schema != 0 || in.UpdatedAt != "" || in.UptimeSeconds != 0 {
+		t.Fatalf("SaveRecord 不应修改调用方结构体: %+v", in)
+	}
+	r, err := LoadRecord(dir)
+	if err != nil || r == nil {
+		t.Fatalf("读取失败: %v", err)
+	}
+	if r.Schema != SchemaVersion || r.UpdatedAt == "" || r.UptimeSeconds <= 0 {
+		t.Fatalf("记录缺少必要字段: %+v", r)
 	}
 }
