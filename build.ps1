@@ -149,6 +149,13 @@ $env:GOOS = "windows"
 $env:GOARCH = "amd64"
 $env:CGO_ENABLED = "0"
 
+# 固定使用项目内缓存，避免默认 %LOCALAPPDATA%\go-build 的权限/占用问题。
+$env:GOCACHE = Join-Path $dist "gocache"
+$env:GOPATH = Join-Path $dist "gopath"
+New-Item -ItemType Directory -Path $env:GOCACHE -Force | Out-Null
+New-Item -ItemType Directory -Path $env:GOPATH -Force | Out-Null
+Write-Host "    GOCACHE: $env:GOCACHE"
+
 Write-Host ("==> 使用 Go: " + (& $goExe version)) -ForegroundColor Cyan
 Write-Host "    go.mod 最低版本: $minVersion"
 
