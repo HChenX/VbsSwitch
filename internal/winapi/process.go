@@ -30,7 +30,7 @@ func RunTimeout(timeout time.Duration, name string, args ...string) Result {
 	return runWithDecoder(timeout, DecodeOEM, name, args...)
 }
 
-// RunUTF8Timeout 执行输出为 UTF-8 的外部命令（pwsh / Windows PowerShell 的托管输出）。
+// RunUTF8Timeout 执行输出为 UTF-8 的外部命令（Windows PowerShell 或 pwsh 的托管输出）。
 // 失败时回退到 OEM 解码，避免非 ASCII 错误文本变成乱码。
 func RunUTF8Timeout(timeout time.Duration, name string, args ...string) Result {
 	return runWithDecoder(timeout, DecodeUTF8, name, args...)

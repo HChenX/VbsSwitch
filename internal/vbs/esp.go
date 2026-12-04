@@ -22,8 +22,8 @@ func findFreeDrive() (string, error) {
 }
 
 // MountESP 用 mountvol 把 EFI 系统分区挂到空闲盘符，返回盘符（如 "X:"）。
-// onMounted 在 mountvol 成功之后、EFI 目录校验之前调用，用于立即登记盘符并落盘执行记录；
-// 这样即使后续校验或中断导致失败，残留盘符也能被清理。
+// onMounted 在 mountvol 成功之后、EFI 目录校验之前调用，用于立即登记盘符并落盘执行记录。
+// 失败时若卷可能仍挂载/登记，返回非空盘符；已确认卸载或从未挂载时返回空串。
 func MountESP(onMounted func(string), logf func(string, ...any)) (string, error) {
 	d, err := findFreeDrive()
 	if err != nil {
@@ -42,13 +42,13 @@ func MountESP(onMounted func(string), logf func(string, ...any)) (string, error)
 	}
 	if st, statErr := os.Stat(d + BS + "EFI"); statErr != nil || !st.IsDir() {
 		if unmountErr := unmountESP(d); unmountErr != nil {
-			return "", fmt.Errorf("挂载 %s 成功但找不到 EFI 目录（%v），且卸载失败: %v", d, statErr, unmountErr)
+			return d, fmt.Errorf("挂载 %s 成功但找不到 EFI 目录（%v），且卸载失败: %v", d, statErr, unmountErr)
 		}
 		return "", fmt.Errorf("挂载 %s 成功但找不到 EFI 目录: %v", d, statErr)
 	}
 	if !winapi.IsEFISystemPartition(d) {
 		if unmountErr := unmountESP(d); unmountErr != nil {
-			return "", fmt.Errorf("挂载 %s 后校验发现不是 FAT/FAT32 的 EFI 系统分区，且卸载失败: %v", d, unmountErr)
+			return d, fmt.Errorf("挂载 %s 后校验发现不是 FAT/FAT32 的 EFI 系统分区，且卸载失败: %v", d, unmountErr)
 		}
 		return "", fmt.Errorf("挂载 %s 后校验发现不是 FAT/FAT32 的 EFI 系统分区", d)
 	}

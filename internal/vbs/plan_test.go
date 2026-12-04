@@ -296,6 +296,9 @@ func TestPlanDisablePendingDeepKeepsBootSeq(t *testing.T) {
 	if hasID(p, "bcd.bootseq.clear") || hasID(p, "bcd.secconfig.delete") {
 		t.Fatalf("待重启确认的深度阶段不应被当作遗留清理，实际 %v", ids(p))
 	}
+	if !p.WaitingReboot {
+		t.Fatalf("应标记 WaitingReboot")
+	}
 	if !strings.Contains(notes(p), "尚未重启") {
 		t.Fatalf("应提示等待重启确认，实际 notes: %v", p.Notes)
 	}
@@ -312,8 +315,59 @@ func TestPlanDisablePendingDeepWhenAlreadyOff(t *testing.T) {
 	if hasID(p, "bcd.bootseq.clear") || hasID(p, "bcd.secconfig.delete") {
 		t.Fatalf("已配置待重启的深度阶段不应被清理，实际 %v", ids(p))
 	}
+	if !p.WaitingReboot {
+		t.Fatalf("应标记 WaitingReboot")
+	}
 	if !strings.Contains(notes(p), "尚未重启") {
 		t.Fatalf("应提示先重启，实际 notes: %v", p.Notes)
+	}
+}
+
+func TestPlanDisablePendingDeepAfterFailedRetry(t *testing.T) {
+	s := newState(2)
+	s.BCD.BootMgr["bootsequence"] = state.BCDValue{Exists: true, Value: bcd.SecGUID}
+	s.BCD.SecConfig = state.SecEntry{Exists: true, Description: bcd.SecDescription, Path: bcd.SecPath}
+	rec := &state.RunRecord{Completed: false, InProgress: true, Deep: true,
+		UpdatedAt: time.Now().Format(time.RFC3339)}
+	p := PlanDisable(s, rec, false)
+	if !p.WaitingReboot {
+		t.Fatalf("深度阶段已写入但后续重试失败时，仍应保留 WaitingReboot")
+	}
+	if hasID(p, "bcd.bootseq.clear") || hasID(p, "bcd.secconfig.delete") {
+		t.Fatalf("不应清理待确认引导项，实际 %v", ids(p))
+	}
+}
+
+func TestPlanDisablePendingDeepWithWorkKeepsWaiting(t *testing.T) {
+	s := newState(2)
+	s.BCD.BootMgr["bootsequence"] = state.BCDValue{Exists: true, Value: bcd.SecGUID}
+	s.BCD.SecConfig = state.SecEntry{Exists: true, Description: bcd.SecDescription, Path: bcd.SecPath}
+	rec := &state.RunRecord{Completed: true, StageA: true, Deep: true,
+		UpdatedAt: time.Now().Format(time.RFC3339)}
+	p := PlanDisable(s, rec, false)
+	if !p.WaitingReboot {
+		t.Fatalf("待重启确认时应标记 WaitingReboot")
+	}
+	if p.Deep {
+		t.Fatalf("等待重启时不应重新规划深度阶段")
+	}
+	if hasID(p, "bcd.bootseq.clear") || hasID(p, "bcd.secconfig.delete") {
+		t.Fatalf("等待重启时不应清理引导项，实际 %v", ids(p))
+	}
+	if !hasID(p, "reg.vbs.off") {
+		t.Fatalf("本轮常规改动仍应保留，实际 %v", ids(p))
+	}
+}
+
+func TestPlanDisableIgnoresBackupWhenCreated(t *testing.T) {
+	s := newState(2)
+	rec := &state.RunRecord{ESPFileCreated: true, ESPBackup: `D:\code\VbsSwitch\backup\stale.bak`}
+	p := PlanDisable(s, rec, true)
+	if !p.ESP.Created {
+		t.Fatalf("应保留 Created=true")
+	}
+	if p.ESP.Backup != "" {
+		t.Fatalf("Created=true 时应忽略备份路径，实际 %q", p.ESP.Backup)
 	}
 }
 

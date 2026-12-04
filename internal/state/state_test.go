@@ -120,6 +120,16 @@ func TestVBSConfigured(t *testing.T) {
 	if !s3.VBSConfigured() {
 		t.Fatalf("WMI 已配置场景非空时应为 true")
 	}
+	s4 := st()
+	s4.SvcsConfigured = []int{4}
+	if !s4.VBSConfigured() {
+		t.Fatalf("WMI 配置位 4 也应视为已配置")
+	}
+	s5 := st()
+	s5.SvcsConfigured = []int{0}
+	if s5.VBSConfigured() {
+		t.Fatalf("配置位 0 不应视为已配置")
+	}
 }
 
 func TestRunningFallback(t *testing.T) {
@@ -248,6 +258,28 @@ func TestRebootedSince(t *testing.T) {
 	}
 	if RebootedSince(&RunRecord{UpdatedAt: "not-a-time"}) {
 		t.Fatalf("非法时间应返回 false")
+	}
+}
+
+func TestRebootedSinceBootID(t *testing.T) {
+	prevBoot := bootID
+	prevUp := uptimeSeconds
+	defer func() { bootID = prevBoot; uptimeSeconds = prevUp }()
+	uptimeSeconds = func() int64 { return 1000000 }
+
+	bootID = func() uint32 { return 200 }
+	rec := &RunRecord{BootID: 100, UptimeSeconds: 1, UpdatedAt: time.Now().Format(time.RFC3339)}
+	if !RebootedSince(rec) {
+		t.Fatalf("BootId 变化时应判定为已重启")
+	}
+	rec.BootID = 200
+	rec.UpdatedAt = time.Now().Add(-24 * time.Hour).Format(time.RFC3339)
+	if RebootedSince(rec) {
+		t.Fatalf("BootId 相同不应因墙钟/运行时长误判为重启")
+	}
+	rec.UptimeSeconds = 2000000
+	if !RebootedSince(rec) {
+		t.Fatalf("BootId 相同但运行时长变小仍应判定为重启")
 	}
 }
 

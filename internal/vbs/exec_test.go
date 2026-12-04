@@ -185,6 +185,30 @@ func TestExecuteRecordsRollbackFailure(t *testing.T) {
 	}
 }
 
+func TestRestoreESPKnownStateRefusesMissingBackup(t *testing.T) {
+	env := newTestEnv(t)
+	env.espLetter = "X:"
+	env.espHadFile = true
+	env.espBackup = ""
+	restoreESPKnownState(env, `\EFI\Microsoft\Boot\SecConfig.efi`)
+	if got := env.RollbackFailures(); len(got) != 1 {
+		t.Fatalf("缺少备份时应记录回滚失败，实际 %v", got)
+	}
+}
+
+func TestActESPRestoreRejectsOutsideBackup(t *testing.T) {
+	env := newTestEnv(t)
+	env.espLetter = "X:"
+	outside := filepath.Join(t.TempDir(), "outside.bak")
+	if err := os.WriteFile(outside, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	it := &Item{Action: ActESPRestore, Name: `\EFI\Microsoft\Boot\SecConfig.efi`, Value: outside}
+	if err := runItem(it, env); err == nil {
+		t.Fatalf("备份目录外的路径必须拒绝")
+	}
+}
+
 func TestResolveItemValue(t *testing.T) {
 	if got := resolveItemValue("partition={{ESP}}:", "X:"); got != "partition=X:" {
 		t.Fatalf("占位符替换错误: %q", got)
@@ -197,27 +221,68 @@ func TestResolveItemValue(t *testing.T) {
 func TestBackupRecordUsable(t *testing.T) {
 	dir := t.TempDir()
 	missing := filepath.Join(dir, "missing.bak")
-	if !backupRecordUsable(true, "") {
+	if !backupRecordUsable(dir, true, "") {
 		t.Fatalf("created=true 时应可跳过备份")
 	}
-	if backupRecordUsable(false, missing) {
+	if backupRecordUsable(dir, false, "") {
+		t.Fatalf("空备份路径不应可跳过")
+	}
+	if backupRecordUsable(dir, false, missing) {
 		t.Fatalf("备份缺失时不应跳过")
 	}
 	empty := filepath.Join(dir, "empty.bak")
 	if err := os.WriteFile(empty, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if backupRecordUsable(false, empty) {
+	if backupRecordUsable(dir, false, empty) {
 		t.Fatalf("0 字节备份不应视为可用")
 	}
 	ok := filepath.Join(dir, "ok.bak")
 	if err := os.WriteFile(ok, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if !backupRecordUsable(false, ok) {
+	if !backupRecordUsable(dir, false, ok) {
 		t.Fatalf("有效备份应可跳过")
 	}
-	if backupRecordUsable(false, dir) {
+	if backupRecordUsable(dir, false, dir) {
 		t.Fatalf("目录不应视为可用备份")
+	}
+	outside := filepath.Join(t.TempDir(), "outside.bak")
+	if err := os.WriteFile(outside, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if backupRecordUsable(dir, false, outside) {
+		t.Fatalf("备份目录外的文件不应视为可用")
+	}
+}
+
+func TestValidateBackupPath(t *testing.T) {
+	root := t.TempDir()
+	ok := filepath.Join(root, "SecConfig.efi.1.2.bak")
+	if err := os.WriteFile(ok, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateBackupPath(root, ok); err != nil {
+		t.Fatalf("备份目录内文件应通过: %v", err)
+	}
+	if err := ValidateBackupPath(root, filepath.Join(root, "missing.bak")); err == nil {
+		t.Fatalf("不存在的备份应拒绝")
+	}
+	empty := filepath.Join(root, "empty.bak")
+	if err := os.WriteFile(empty, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateBackupPath(root, empty); err == nil {
+		t.Fatalf("0 字节备份应拒绝")
+	}
+	outside := filepath.Join(t.TempDir(), "outside.bak")
+	if err := os.WriteFile(outside, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateBackupPath(root, outside); err == nil {
+		t.Fatalf("备份目录外文件应拒绝")
+	}
+	if err := ValidateBackupPath(root, root); err == nil {
+		t.Fatalf("目录应拒绝")
 	}
 }

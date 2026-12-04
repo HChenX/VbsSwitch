@@ -172,6 +172,78 @@ func TestLoadRejectsDuplicateAndMissingTargets(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsDwordWithoutData(t *testing.T) {
+	sn := sampleSnapshot()
+	sn.Registry = setReg(sn.Registry, KeyDeviceGuard, "EnableVirtualizationBasedSecurity",
+		RegValue{Exists: true, Type: "REG_DWORD", RegType: 4})
+	b, _ := json.Marshal(sn)
+	path := filepath.Join(t.TempDir(), "dword-nodata.json")
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadSnapshot(path); err == nil {
+		t.Fatalf("存在但缺少 DWORD 数据的快照应被拒绝")
+	}
+}
+
+func TestLoadRejectsStringWithoutData(t *testing.T) {
+	sn := sampleSnapshot()
+	sn.Registry = setReg(sn.Registry, KeyDeviceGuard, "EnableVirtualizationBasedSecurity",
+		RegValue{Exists: true, Type: "REG_SZ", RegType: 1})
+	b, _ := json.Marshal(sn)
+	path := filepath.Join(t.TempDir(), "str-nodata.json")
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadSnapshot(path); err == nil {
+		t.Fatalf("存在但缺少字符串数据的快照应被拒绝")
+	}
+}
+
+func TestLoadRejectsEmptySecConfigField(t *testing.T) {
+	sn := sampleSnapshot()
+	yes := true
+	sn.BCD.SecConfig = SecEntry{Exists: true, Description: "DebugTool", Path: testSecGUID,
+		Device: "", DeviceSet: &yes}
+	b, _ := json.Marshal(sn)
+	path := filepath.Join(t.TempDir(), "sec-empty-device.json")
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadSnapshot(path); err == nil {
+		t.Fatalf("SecConfig 字段存在但为空应被拒绝")
+	}
+}
+
+func TestLoadAcceptsEmptyBinary(t *testing.T) {
+	sn := sampleSnapshot()
+	sn.Registry = setReg(sn.Registry, KeyLsa, "LsaCfgFlags",
+		RegValue{Exists: true, Type: "REG_BINARY", RegType: 3})
+	b, _ := json.Marshal(sn)
+	path := filepath.Join(t.TempDir(), "empty-binary.json")
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadSnapshot(path); err != nil {
+		t.Fatalf("空二进制值应可加载: %v", err)
+	}
+}
+
+func TestLoadRecordRejectsBadTime(t *testing.T) {
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"missing": `{"schema":1}`,
+		"bad":     `{"schema":1,"updatedAt":"not-time"}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "runrecord.json"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadRecord(dir); err == nil {
+			t.Fatalf("%s: 更新时间无效的记录应被拒绝", name)
+		}
+	}
+}
+
 func TestLoadRejectsSecConfigWithoutPath(t *testing.T) {
 	dir := t.TempDir()
 	sn := sampleSnapshot()
@@ -299,7 +371,7 @@ func TestRunRecord(t *testing.T) {
 	if r, err := LoadRecord(dir); err != nil || r != nil {
 		t.Fatalf("没有记录时应返回 (nil,nil): %+v %v", r, err)
 	}
-	in := &RunRecord{StageA: true, Completed: true, ESPBackup: `D:\code\VbsSwitch\backup\x.bak`, ESPLetter: "X:"}
+	in := &RunRecord{StageA: true, Completed: true, ESPBackup: `D:\code\VbsSwitch\backup\x.bak`, ESPLetter: "X:", ESPVolumeSerial: 12345}
 	if err := SaveRecord(dir, in); err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +379,8 @@ func TestRunRecord(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取记录失败: %v", err)
 	}
-	if r == nil || !r.StageA || !r.Completed || r.ESPLetter != "X:" || r.ESPBackup != in.ESPBackup || r.UptimeSeconds == 0 {
+	if r == nil || !r.StageA || !r.Completed || r.ESPLetter != "X:" || r.ESPBackup != in.ESPBackup ||
+		r.ESPVolumeSerial != in.ESPVolumeSerial || r.UptimeSeconds == 0 {
 		t.Fatalf("记录往返失败: %+v", r)
 	}
 }
@@ -361,22 +434,41 @@ func TestWriteAtomicConcurrent(t *testing.T) {
 
 func TestCleanupTempFiles(t *testing.T) {
 	dir := t.TempDir()
-	tmp := filepath.Join(dir, "runrecord.json.tmp-123")
-	if err := os.WriteFile(tmp, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
+	temps := []string{
+		"runrecord.json.tmp-123",
+		"snapshot-20260101-000000-pre-disable.json.tmp-1",
+		"snapshot-20260101-000000-2-pre-disable.json.tmp-2",
+		"SecConfig.efi.123.456.bak.tmp-1",
 	}
-	keep := filepath.Join(dir, "keep.json")
-	if err := os.WriteFile(keep, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
+	for _, name := range temps {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if n := CleanupTempFiles(dir); n != 1 {
-		t.Fatalf("应清理 1 个临时文件，实际 %d", n)
+	keep := []string{
+		"keep.json",
+		"notes.tmp-1",
+		"snapshot-notes.json.tmp-1",
+		"runrecord.json.tmp-abc",
+		"SecConfig.efi.123.456.bak.tmp-abc",
 	}
-	if _, err := os.Stat(tmp); !os.IsNotExist(err) {
-		t.Fatalf("临时文件未删除")
+	for _, name := range keep {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := os.Stat(keep); err != nil {
-		t.Fatalf("正常文件不应被删除")
+	if n := CleanupTempFiles(dir); n != len(temps) {
+		t.Fatalf("应清理 %d 个工具临时文件，实际 %d", len(temps), n)
+	}
+	for _, name := range temps {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("工具临时文件未删除: %s", name)
+		}
+	}
+	for _, name := range keep {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("无关文件不应被删除: %s: %v", name, err)
+		}
 	}
 }
 

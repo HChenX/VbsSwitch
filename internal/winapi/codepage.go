@@ -47,7 +47,7 @@ func DecodeOEM(b []byte) string {
 	return string(b)
 }
 
-// DecodeUTF8 解码声明为 UTF-8 的输出（pwsh）。非法 UTF-8 时回退到 OEM/ANSI，避免直接丢弃内容。
+// DecodeUTF8 解码声明为 UTF-8 的输出（Windows PowerShell/pwsh）。非法 UTF-8 时回退到 OEM/ANSI，避免直接丢弃内容。
 func DecodeUTF8(b []byte) string {
 	if len(b) == 0 {
 		return ""

@@ -20,7 +20,7 @@ type Item struct {
 	Detail string
 	Undo   []Item
 
-	// Reg 用于按原类型/原数据还原注册表值（ActRegWrite）。
+	// Reg 用于按原类型/原值还原注册表值（ActRegWrite）。
 	Reg *state.RegValue
 	// Resolved 记录执行时替换占位符后的实际写入值，供回读校验使用。
 	Resolved string
@@ -53,10 +53,13 @@ type ESPPlan struct {
 type Plan struct {
 	Items []Item
 	Deep  bool
-	Notes []string
-	ESP   ESPPlan
-	// ModifiesConfig 表示计划包含会改变配置的写入（常规阶段或深度阶段）；
-	// 只清理遗留引导项的计划不改变系统配置，不需要新建关闭前基线快照。
+	// WaitingReboot 表示上一轮深度阶段已写入、正在等待重启完成固件确认。
+	// 这种情况下即使计划为空也不是“已完成”，不能按“已关闭”处理。
+	WaitingReboot bool
+	Notes         []string
+	ESP           ESPPlan
+	// ModifiesConfig 表示计划包含会改变 VBS/安全开关配置的写入（常规阶段或深度阶段）；
+	// 仅清理遗留引导项的计划不改变安全开关配置，不需要新建关闭前基线快照。
 	ModifiesConfig bool
 }
 
@@ -65,8 +68,8 @@ func (p *Plan) Empty() bool { return p == nil || len(p.Items) == 0 }
 
 func (p *Plan) note(s string) { p.Notes = append(p.Notes, s) }
 
-// recomputeModifiesConfig 按计划中的实际步骤计算是否会改配置：
-// 仅清理遗留引导项/悬空 bootsequence 的步骤不改变配置，不需要新建基线快照。
+// recomputeModifiesConfig 按计划中的实际步骤计算是否会改安全开关配置：
+// 仅清理遗留引导项/悬空 bootsequence 的步骤不改变安全开关配置，不需要新建基线快照。
 func (p *Plan) recomputeModifiesConfig() {
 	p.ModifiesConfig = false
 	for _, it := range p.Items {
@@ -198,8 +201,13 @@ func restoreRegItem(want, cur state.RegValue) (Item, bool) {
 func PlanDisable(s *state.State, rec *state.RunRecord, forceDeep bool) *Plan {
 	p := &Plan{}
 	if rec != nil {
-		p.ESP = ESPPlan{Known: rec.ESPFileCreated || rec.ESPBackup != "",
-			Created: rec.ESPFileCreated, Backup: rec.ESPBackup}
+		backup := rec.ESPBackup
+		if rec.ESPFileCreated {
+			// 原始 ESP 上没有文件时不需要备份；忽略异常/陈旧的备份路径。
+			backup = ""
+		}
+		p.ESP = ESPPlan{Known: rec.ESPFileCreated || backup != "",
+			Created: rec.ESPFileCreated, Backup: backup}
 		if rec.InProgress {
 			p.note("上次执行未正常结束（被强制结束或断电），本轮按当前状态重新计算计划")
 		}
@@ -210,6 +218,7 @@ func PlanDisable(s *state.State, rec *state.RunRecord, forceDeep bool) *Plan {
 
 	if !needWork && !forceDeep {
 		if pendingDeepStage(rec, s) {
+			p.WaitingReboot = true
 			p.note("上一轮深度阶段已执行但尚未重启确认，保留 SecConfig 引导项与 bootsequence；请先重启完成固件确认")
 			return p
 		}
@@ -296,6 +305,7 @@ func PlanDisable(s *state.State, rec *state.RunRecord, forceDeep bool) *Plan {
 
 	if !needDeep {
 		if pendingDeepStage(rec, s) {
+			p.WaitingReboot = true
 			p.note("上一轮深度阶段已执行但尚未重启确认，保留 SecConfig 引导项与 bootsequence；请先重启完成固件确认")
 			return p
 		}
@@ -341,14 +351,15 @@ func PlanDisable(s *state.State, rec *state.RunRecord, forceDeep bool) *Plan {
 	return p
 }
 
-// pendingDeepStage 判断上一轮深度阶段是否已执行但尚未重启确认。
+// pendingDeepStage 判断上一轮深度阶段是否已写入但尚未重启确认。
 //
-// 唯一可靠的「仍在等待固件确认」标志是 {bootmgr} bootsequence 仍指向 SecConfig：
-// 只有它会真正让下一次启动进入 SecConfig；重启后固件通常会清除该值。
+// 记录中的 Deep=true 表示深度阶段曾成功写入；后续常规重试即使失败也不能
+// 抹掉这个事实。是否仍在等待确认最终以 {bootmgr} bootsequence 为准：
+// 只有它会真正让下一次启动进入 SecConfig，重启后固件通常会清除该值。
 // 不能仅凭 SecConfig 引导项存在就认定待确认：确认完成后条目仍会留在 BCD 中，
 // 若再遇到运行时长判断失效，就会把已经完成的流程误判为待重启，永远不清理。
 func pendingDeepStage(rec *state.RunRecord, s *state.State) bool {
-	if rec == nil || !rec.Completed || !rec.Deep || state.RebootedSince(rec) {
+	if rec == nil || !rec.Deep || state.RebootedSince(rec) {
 		return false
 	}
 	bs, ok := s.BCD.BootMgr["bootsequence"]
@@ -486,7 +497,8 @@ func deepItems(s *state.State, esp ESPPlan) []Item {
 }
 
 // PlanRestore 计算「还原到快照状态」的差异计划。
-// 顺序：注册表 -> BCD hyper/vsm -> 挂载 ESP（如需要）-> SecConfig 条目/字段 -> ESP 文件 -> bootsequence -> 卸载。
+// 重建条目：注册表 -> BCD hyper/vsm -> 挂载 ESP（如需要）-> SecConfig 条目/字段 -> ESP 文件 -> bootsequence -> 卸载。
+// 删除条目：注册表 -> BCD hyper/vsm -> 挂载 ESP（如需要）-> 清 bootsequence -> 删条目 -> ESP 文件 -> 卸载。
 func PlanRestore(s *state.State, sn *state.Snapshot, esp ESPPlan) *Plan {
 	p := &Plan{ESP: esp}
 

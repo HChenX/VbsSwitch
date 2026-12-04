@@ -165,10 +165,8 @@ func LoadSnapshot(path string) (*Snapshot, error) {
 	if err := validateRegistry(sn.Registry); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	if sn.BCD.SecConfig.Exists {
-		if !sn.BCD.SecConfig.FieldSet("path", sn.BCD.SecConfig.Path, sn.BCD.SecConfig.PathSet) {
-			return nil, fmt.Errorf("快照的 SecConfig 引导项缺少 path: %s", path)
-		}
+	if err := sn.BCD.SecConfig.Validate(); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return &sn, nil
 }
@@ -200,8 +198,8 @@ func validateRegistry(vals []RegValue) error {
 	}
 	seen := map[string]bool{}
 	for _, v := range vals {
-		if v.Key == "" || v.Name == "" {
-			return fmt.Errorf("快照包含无效的注册表项")
+		if err := v.Validate(); err != nil {
+			return fmt.Errorf("快照包含无效的注册表项: %w", err)
 		}
 		id := strings.ToLower(v.Key) + "|" + strings.ToLower(v.Name)
 		if seen[id] {
@@ -283,17 +281,19 @@ func LatestSnapshot(dir string) (string, error) {
 
 // RunRecord 记录执行状态，用于中断恢复与「上一轮是否无效」判断。
 type RunRecord struct {
-	Schema         int    `json:"schema"`
-	UpdatedAt      string `json:"updatedAt"`
-	UptimeSeconds  int64  `json:"uptimeSeconds,omitempty"`
-	StageA         bool   `json:"stageAApplied"`
-	Deep           bool   `json:"deepStageApplied"`
-	InProgress     bool   `json:"inProgress,omitempty"`
-	Completed      bool   `json:"completed,omitempty"`
-	SnapshotPath   string `json:"snapshotPath,omitempty"`
-	ESPFileCreated bool   `json:"espFileCreated,omitempty"`
-	ESPBackup      string `json:"espBackup,omitempty"`
-	ESPLetter      string `json:"espLetter,omitempty"`
+	Schema          int    `json:"schema"`
+	UpdatedAt       string `json:"updatedAt"`
+	UptimeSeconds   int64  `json:"uptimeSeconds,omitempty"`
+	BootID          uint32 `json:"bootId,omitempty"`
+	StageA          bool   `json:"stageAApplied"`
+	Deep            bool   `json:"deepStageApplied"`
+	InProgress      bool   `json:"inProgress,omitempty"`
+	Completed       bool   `json:"completed,omitempty"`
+	SnapshotPath    string `json:"snapshotPath,omitempty"`
+	ESPFileCreated  bool   `json:"espFileCreated,omitempty"`
+	ESPBackup       string `json:"espBackup,omitempty"`
+	ESPLetter       string `json:"espLetter,omitempty"`
+	ESPVolumeSerial uint32 `json:"espVolumeSerial,omitempty"`
 }
 
 // LoadRecord 读取执行记录。
@@ -314,6 +314,12 @@ func LoadRecord(dir string) (*RunRecord, error) {
 	if r.Schema != SchemaVersion {
 		return nil, fmt.Errorf("执行记录版本不支持: %d（本工具支持 %d）", r.Schema, SchemaVersion)
 	}
+	if r.UpdatedAt == "" {
+		return nil, fmt.Errorf("执行记录缺少更新时间")
+	}
+	if _, err := time.Parse(time.RFC3339, r.UpdatedAt); err != nil {
+		return nil, fmt.Errorf("执行记录更新时间格式错误: %w", err)
+	}
 	return &r, nil
 }
 
@@ -326,6 +332,7 @@ func SaveRecord(dir string, r *RunRecord) error {
 	cp.Schema = SchemaVersion
 	cp.UpdatedAt = time.Now().Format(time.RFC3339)
 	cp.UptimeSeconds = uptimeSeconds()
+	cp.BootID = bootID()
 	b, err := json.MarshalIndent(&cp, "", "  ")
 	if err != nil {
 		return err
@@ -333,7 +340,23 @@ func SaveRecord(dir string, r *RunRecord) error {
 	return WriteAtomic(filepath.Join(dir, "runrecord.json"), append(b, '\n'))
 }
 
-// CleanupTempFiles 删除目录下由本工具原子写留下的临时文件（*.tmp-*）。
+// 本工具原子写产生的临时文件名。只按这些精确模式清理，避免删除用户文件。
+var stateTempPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`^runrecord\.json\.tmp-[0-9]+$`),
+	regexp.MustCompile(`^snapshot-\d{8}-\d{6}(?:-\d+)?-(?:pre-disable|pre-restore)(?:-\d+)?\.json\.tmp-[0-9]+$`),
+	regexp.MustCompile(`^SecConfig\.efi\.[0-9]+\.[0-9]+\.bak\.tmp-[0-9]+$`),
+}
+
+func isStateTempFile(name string) bool {
+	for _, p := range stateTempPatterns {
+		if p.MatchString(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// CleanupTempFiles 删除目录下由本工具原子写留下的临时文件。
 func CleanupTempFiles(dir string) int {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -344,7 +367,7 @@ func CleanupTempFiles(dir string) int {
 		if e.IsDir() {
 			continue
 		}
-		if strings.Contains(e.Name(), ".tmp-") {
+		if isStateTempFile(e.Name()) {
 			if err := os.Remove(filepath.Join(dir, e.Name())); err == nil {
 				n++
 			}

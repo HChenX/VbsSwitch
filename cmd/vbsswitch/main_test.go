@@ -7,7 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"vbsswitch/internal/logx"
 	"vbsswitch/internal/state"
+	"vbsswitch/internal/vbs"
 )
 
 func TestAbsolutizeArgs(t *testing.T) {
@@ -46,6 +48,78 @@ func TestValidateBackup(t *testing.T) {
 	}
 	if err := validateBackup(base, filepath.Join(backupDir, "missing.bak")); err == nil {
 		t.Fatalf("不存在的备份必须拒绝")
+	}
+	empty := filepath.Join(backupDir, "empty.bak")
+	if err := os.WriteFile(empty, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateBackup(base, empty); err == nil {
+		t.Fatalf("空备份必须拒绝")
+	}
+}
+
+func TestValidateRecordESPBackup(t *testing.T) {
+	base := t.TempDir()
+	backupDir := filepath.Join(base, "backup")
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ok := filepath.Join(backupDir, "ok.bak")
+	if err := os.WriteFile(ok, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(backupDir, "missing.bak")
+	if err := validateRecordESPBackup(base, nil); err != nil {
+		t.Fatalf("nil 记录应通过: %v", err)
+	}
+	if err := validateRecordESPBackup(base, &state.RunRecord{ESPFileCreated: true, ESPBackup: missing}); err != nil {
+		t.Fatalf("Created=true 应忽略备份: %v", err)
+	}
+	if err := validateRecordESPBackup(base, &state.RunRecord{ESPBackup: ok}); err != nil {
+		t.Fatalf("有效备份应通过: %v", err)
+	}
+	if err := validateRecordESPBackup(base, &state.RunRecord{ESPBackup: missing}); err == nil {
+		t.Fatalf("缺失备份应拒绝")
+	}
+}
+
+func TestLoadRestoreTargetBackupRules(t *testing.T) {
+	base := t.TempDir()
+	st := fullState()
+	sn, err := state.NewSnapshot(st, state.KindPreDisable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapPath, err := state.SaveSnapshot(filepath.Join(base, "snapshots"), sn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(base, "backup", "missing.bak")
+
+	rec := &state.RunRecord{SnapshotPath: snapPath, ESPFileCreated: true, ESPBackup: missing}
+	if err := state.SaveRecord(base, rec); err != nil {
+		t.Fatal(err)
+	}
+	lg, err := logx.New(filepath.Join(base, "test.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lg.Close()
+	e := &env{dir: base, log: lg, opts: options{restoreFrom: snapPath}}
+	got, esp, err := e.loadRestoreTarget()
+	if err != nil {
+		t.Fatalf("Created=true 时应忽略陈旧备份: %v", err)
+	}
+	if got == nil || !esp.Created || esp.Backup != "" {
+		t.Fatalf("应返回 Created=true 且忽略备份，实际 sn=%v esp=%+v", got, esp)
+	}
+
+	rec = &state.RunRecord{SnapshotPath: snapPath, ESPBackup: missing}
+	if err := state.SaveRecord(base, rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.loadRestoreTarget(); err == nil {
+		t.Fatalf("Created=false 且备份缺失时应拒绝还原")
 	}
 }
 
@@ -182,26 +256,105 @@ func TestLowIntegrityAdvice(t *testing.T) {
 }
 
 func TestValidateOptions(t *testing.T) {
-	if err := validateOptions(&options{jsonOut: true}); err == nil {
-		t.Fatalf("--json 不带 --check 应报错")
+	bad := []*options{
+		{jsonOut: true},
+		{check: true, dryRun: true},
+		{check: true, restore: true},
+		{check: true, restoreFrom: "x"},
+		{check: true, deep: true},
+		{check: true, yes: true},
+		{restore: true, restoreFrom: "x"},
+		{deep: true, restore: true},
+		{deep: true, restoreFrom: "x"},
+		{jsonOut: true, check: true, dryRun: true},
 	}
-	if err := validateOptions(&options{jsonOut: true, check: true}); err != nil {
-		t.Fatalf("--check --json 应合法: %v", err)
+	for _, o := range bad {
+		if err := validateOptions(o); err == nil {
+			t.Fatalf("组合应被拒绝: %+v", o)
+		}
 	}
-	if err := validateOptions(&options{check: true}); err != nil {
-		t.Fatalf("普通参数应合法: %v", err)
+	good := []*options{
+		{check: true},
+		{check: true, jsonOut: true},
+		{dryRun: true},
+		{dryRun: true, deep: true},
+		{dryRun: true, restore: true},
+		{dryRun: true, restoreFrom: "x"},
+		{restore: true, yes: true},
+		{restoreFrom: "x", yes: true},
+		{deep: true},
+		{deep: true, yes: true},
+	}
+	for _, o := range good {
+		if err := validateOptions(o); err != nil {
+			t.Fatalf("组合应合法: %+v: %v", o, err)
+		}
 	}
 }
 
-func TestHasFlag(t *testing.T) {
-	if !hasFlag([]string{"-h", "--json"}, "json") {
-		t.Fatalf("-h --json 应检出 json")
+func TestEmptyDisableCode(t *testing.T) {
+	running := &state.State{VBSKnown: true, VBSStatus: 2}
+	if got := emptyDisableCode(running, &vbs.Plan{}); got != exitFailure {
+		t.Fatalf("VBS 仍运行且计划为空应失败，实际 %d", got)
 	}
-	if hasFlag([]string{"--check"}, "json") {
-		t.Fatalf("未出现 json 时不应检出")
+	configured := &state.State{VBSKnown: true, VBSStatus: 1}
+	if got := emptyDisableCode(configured, &vbs.Plan{}); got != exitFailure {
+		t.Fatalf("VBS 已配置且计划为空应失败，实际 %d", got)
 	}
-	if !hasFlag([]string{"--json=true"}, "json") {
-		t.Fatalf("等号形式应检出")
+	off := &state.State{VBSKnown: true, VBSStatus: 0}
+	if got := emptyDisableCode(off, &vbs.Plan{}); got != exitOK {
+		t.Fatalf("VBS 已关闭且计划为空应成功，实际 %d", got)
+	}
+	if got := emptyDisableCode(running, &vbs.Plan{WaitingReboot: true}); got != exitOK {
+		t.Fatalf("等待重启确认应成功，实际 %d", got)
+	}
+}
+
+func TestApplyDisableSuccess(t *testing.T) {
+	r := &state.RunRecord{}
+	applyDisableSuccess(r, &vbs.Plan{ModifiesConfig: true, WaitingReboot: true})
+	if !r.StageA || !r.Deep {
+		t.Fatalf("待重启的常规计划应保留 StageA/Deep: %+v", r)
+	}
+	r = &state.RunRecord{}
+	applyDisableSuccess(r, &vbs.Plan{ModifiesConfig: true, Deep: true})
+	if !r.StageA || !r.Deep {
+		t.Fatalf("深度计划应写入 StageA/Deep: %+v", r)
+	}
+	r = &state.RunRecord{StageA: true, Deep: true}
+	applyDisableSuccess(r, &vbs.Plan{ModifiesConfig: false})
+	if r.StageA || r.Deep {
+		t.Fatalf("纯清理成功应清除 StageA/Deep: %+v", r)
+	}
+}
+
+func TestNewLogPathConcurrent(t *testing.T) {
+	base := t.TempDir()
+	const n = 16
+	ch := make(chan string, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			p, err := newLogPath(base)
+			if err != nil {
+				ch <- "ERR:" + err.Error()
+				return
+			}
+			ch <- p
+		}()
+	}
+	seen := map[string]bool{}
+	for i := 0; i < n; i++ {
+		p := <-ch
+		if strings.HasPrefix(p, "ERR:") {
+			t.Fatal(p)
+		}
+		if seen[p] {
+			t.Fatalf("并发分配了重复日志路径: %s", p)
+		}
+		seen[p] = true
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("日志路径应已占位: %s: %v", p, err)
+		}
 	}
 }
 
@@ -213,19 +366,23 @@ func TestShouldPauseOnExit(t *testing.T) {
 		ownsConsole bool
 		elevated    bool
 		pauseFlag   bool
+		jsonOut     bool
 		want        bool
 	}{
-		{"双击带参数成功", exitOK, true, true, false, false, true},
-		{"双击带参数失败", exitFailure, true, true, false, false, true},
-		{"cmd 带参数", exitOK, true, false, false, false, false},
-		{"双击无参数成功", exitOK, false, true, false, false, false},
-		{"双击无参数失败", exitFailure, false, true, false, false, true},
-		{"提权子进程无标志", exitOK, true, true, true, false, false},
-		{"提权子进程有标志", exitOK, false, true, true, true, true},
-		{"显式暂停标志", exitOK, false, false, false, true, true},
+		{"双击带参数成功", exitOK, true, true, false, false, false, true},
+		{"双击带参数失败", exitFailure, true, true, false, false, false, true},
+		{"cmd 带参数", exitOK, true, false, false, false, false, false},
+		{"双击无参数成功", exitOK, false, true, false, false, false, false},
+		{"双击无参数失败", exitFailure, false, true, false, false, false, true},
+		{"提权子进程无标志", exitOK, true, true, true, false, false, false},
+		{"提权子进程有标志", exitOK, false, true, true, true, false, true},
+		{"显式暂停标志", exitOK, false, false, false, true, false, true},
+		{"双击带参数 JSON 成功", exitOK, true, true, false, false, true, false},
+		{"双击带参数 JSON 失败", exitFailure, true, true, false, false, true, false},
+		{"提权子进程 JSON 且带暂停标志", exitOK, false, true, true, true, true, false},
 	}
 	for _, c := range cases {
-		if got := shouldPauseOnExit(c.code, c.hasArgs, c.ownsConsole, c.elevated, c.pauseFlag); got != c.want {
+		if got := shouldPauseOnExit(c.code, c.hasArgs, c.ownsConsole, c.elevated, c.pauseFlag, c.jsonOut); got != c.want {
 			t.Errorf("%s: shouldPauseOnExit(...) = %v, want %v", c.name, got, c.want)
 		}
 	}

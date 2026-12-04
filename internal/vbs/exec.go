@@ -26,6 +26,7 @@ type Env struct {
 
 	mu              sync.Mutex
 	espLetter       string
+	espVolumeSerial uint32
 	espKnown        bool
 	espHadFile      bool
 	espBackup       string
@@ -42,6 +43,10 @@ func (e *Env) ApplyESPPlan(p ESPPlan) {
 	e.espHadFile = p.Known && !p.Created
 	e.espCreated = p.Known && p.Created
 	e.espBackup = p.Backup
+	if p.Created {
+		// 原始 ESP 上没有文件时备份路径无意义，避免把异常/陈旧路径带入记录。
+		e.espBackup = ""
+	}
 }
 
 // ESPCreated 报告关闭前 ESP 上是否没有 SecConfig.efi（由本工具复制）。
@@ -63,6 +68,13 @@ func (e *Env) ESPLetter() string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.espLetter
+}
+
+// ESPVolumeSerial 返回当前 ESP 的卷序列号（未挂载或读取失败为 0）。
+func (e *Env) ESPVolumeSerial() uint32 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.espVolumeSerial
 }
 
 // UnmountError 返回最近一次卸载 ESP 的错误（成功或未尝试为 nil）。
@@ -104,6 +116,7 @@ func (e *Env) ReleaseESP() {
 	e.mu.Lock()
 	if e.espLetter == d {
 		e.espLetter = ""
+		e.espVolumeSerial = 0
 	}
 	e.unmountErr = nil
 	e.mu.Unlock()
@@ -246,17 +259,27 @@ func runItem(it *Item, env *Env) error {
 
 	case ActESPMount:
 		d, err := MountESP(func(d string) {
+			serial, _ := winapi.VolumeSerial(d + BS)
 			env.mu.Lock()
 			env.espLetter = d
+			env.espVolumeSerial = serial
 			env.mu.Unlock()
 			env.progress()
 		}, func(f string, a ...any) { env.Log.Info(f, a...) })
-		if err != nil {
-			return err
+		// MountESP 失败时返回的 d 表示仍可能处于挂载/登记状态的盘符；
+		// 空串表示已卸载或从未挂载。无论哪种情况都同步登记并落盘，避免残留。
+		var serial uint32
+		if d != "" {
+			serial, _ = winapi.VolumeSerial(d + BS)
 		}
 		env.mu.Lock()
 		env.espLetter = d
+		env.espVolumeSerial = serial
 		env.mu.Unlock()
+		env.progress()
+		if err != nil {
+			return err
+		}
 		return nil
 
 	case ActESPUnmount:
@@ -295,12 +318,8 @@ func runItem(it *Item, env *Env) error {
 		if src == "" {
 			return fmt.Errorf("没有可用的 ESP 备份")
 		}
-		st, err := os.Stat(src)
-		if err != nil {
-			return fmt.Errorf("读取 ESP 备份失败: %w", err)
-		}
-		if st.IsDir() {
-			return fmt.Errorf("ESP 备份路径是目录: %s", src)
+		if err := ValidateBackupPath(env.BackupDir, src); err != nil {
+			return fmt.Errorf("ESP 备份不可用: %w", err)
 		}
 		return copyFile(src, espJoin(letter, it.Name))
 	}
@@ -356,15 +375,11 @@ func verifyRegDword(key, name string, want uint32) error {
 }
 
 // backupRecordUsable 判断执行记录中的 ESP 原始状态是否足以跳过备份。
-func backupRecordUsable(created bool, backup string) bool {
+func backupRecordUsable(root string, created bool, backup string) bool {
 	if created {
 		return true
 	}
-	if backup == "" {
-		return false
-	}
-	st, err := os.Stat(backup)
-	return err == nil && !st.IsDir() && st.Size() > 0
+	return ValidateBackupPath(root, backup) == nil
 }
 
 // backupESPFile 在覆盖前备份 ESP 上已有的 SecConfig.efi。
@@ -378,7 +393,7 @@ func backupESPFile(env *Env, rel string) error {
 	known, created, backup := env.espKnown, env.espCreated, env.espBackup
 	env.mu.Unlock()
 	if known {
-		if backupRecordUsable(created, backup) {
+		if backupRecordUsable(env.BackupDir, created, backup) {
 			if created {
 				env.Log.Info("沿用上次执行记录：ESP 上原本没有 SecConfig.efi，跳过备份")
 			} else {
@@ -389,6 +404,7 @@ func backupESPFile(env *Env, rel string) error {
 		env.Log.Warn("执行记录中的 ESP 备份不可用，重新备份")
 		env.mu.Lock()
 		env.espKnown = false
+		env.espBackup = ""
 		env.mu.Unlock()
 	}
 	src := espJoin(letter, rel)
@@ -405,6 +421,9 @@ func backupESPFile(env *Env, rel string) error {
 	}
 	if st.IsDir() {
 		return fmt.Errorf("ESP 上的 %s 是目录", rel)
+	}
+	if st.Size() == 0 {
+		return fmt.Errorf("ESP 上的 %s 为空，拒绝备份", rel)
 	}
 	if err := os.MkdirAll(env.BackupDir, 0o755); err != nil {
 		return err
@@ -666,16 +685,24 @@ func restoreESPKnownState(env *Env, rel string) {
 	hadFile, backup := env.espHadFile, env.espBackup
 	env.mu.Unlock()
 	target := espJoin(letter, rel)
-	if hadFile && backup != "" {
+	if hadFile {
+		if backup == "" {
+			env.recordRollbackFailure("ESP 原始文件存在，但执行记录没有可用备份: " + rel)
+			return
+		}
+		if err := ValidateBackupPath(env.BackupDir, backup); err != nil {
+			env.recordRollbackFailure("ESP 备份不可用，无法恢复原文件: " + err.Error())
+			return
+		}
 		if err := copyFile(backup, target); err != nil {
-			env.Log.Error("恢复 ESP 备份失败: %v", err)
+			env.recordRollbackFailure("恢复 ESP 备份失败: " + err.Error())
 		} else {
 			env.Log.Warn("已还原 ESP 上的原 %s", rel)
 		}
 		return
 	}
 	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
-		env.Log.Error("删除 ESP 上的新建文件失败: %v", err)
+		env.recordRollbackFailure("删除 ESP 上的新建文件失败: " + err.Error())
 	}
 }
 

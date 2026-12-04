@@ -74,7 +74,7 @@ func run() (code int) {
 		if suppressExitPause {
 			return
 		}
-		if shouldPauseOnExit(code, len(os.Args) > 1, ownsConsole, opts.elevated, opts.pauseOnExit) {
+		if shouldPauseOnExit(code, len(os.Args) > 1, ownsConsole, opts.elevated, opts.pauseOnExit, opts.jsonOut) {
 			pauseAtExit(code)
 		}
 	}()
@@ -84,10 +84,6 @@ func run() (code int) {
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		basicStop()
 		if errors.Is(err, flag.ErrHelp) {
-			if opts.jsonOut || hasFlag(os.Args[1:], "json") {
-				fmt.Fprintln(os.Stderr, "--json 只能与 --check 一起使用")
-				return exitUsage
-			}
 			return exitOK
 		}
 		return exitUsage
@@ -286,21 +282,26 @@ func newFlagSet(opts *options) (*flag.FlagSet, *bool) {
 	return fs, showVer
 }
 
-// hasFlag 判断原始参数中是否出现过某个布尔开关（用于 flag.Parse 提前返回的帮助场景）。
-func hasFlag(args []string, name string) bool {
-	long, short := "--"+name, "-"+name
-	for _, a := range args {
-		if a == long || a == short || strings.HasPrefix(a, long+"=") || strings.HasPrefix(a, short+"=") {
-			return true
-		}
-	}
-	return false
-}
-
 // validateOptions 校验参数组合，避免互斥/无意义的组合被静默接受。
 func validateOptions(o *options) error {
 	if o.jsonOut && !o.check {
 		return errors.New("--json 只能与 --check 一起使用")
+	}
+	if o.check {
+		switch {
+		case o.dryRun, o.restore, o.restoreFrom != "":
+			return errors.New("--check 不能与 --dry-run、--restore 或 --restore-from 组合")
+		case o.deep:
+			return errors.New("--deep 只能用于关闭动作，不能与 --check 组合")
+		case o.yes:
+			return errors.New("--yes 不能与 --check 组合")
+		}
+	}
+	if o.restore && o.restoreFrom != "" {
+		return errors.New("--restore 与 --restore-from 只能选一个")
+	}
+	if o.deep && (o.restore || o.restoreFrom != "") {
+		return errors.New("--deep 只能用于关闭动作，不能与还原组合")
 	}
 	return nil
 }
@@ -308,7 +309,12 @@ func validateOptions(o *options) error {
 // shouldPauseOnExit 判断退出前是否必须等待用户确认。
 // ownsConsole 为 true 表示窗口由本进程独占，退出后就会消失；从 cmd/PowerShell
 // 启动时窗口属于 shell，不需要暂停。带参数或非 0 退出码时必须保留窗口。
-func shouldPauseOnExit(code int, hasArgs, ownsConsole, elevated, pauseOnExit bool) bool {
+func shouldPauseOnExit(code int, hasArgs, ownsConsole, elevated, pauseOnExit, jsonOut bool) bool {
+	if jsonOut {
+		// JSON 输出必须保持纯文本，退出暂停提示会污染 stdout；
+		// 该判断必须早于 --pause-on-exit，提权父进程也可能附加这个参数。
+		return false
+	}
 	if pauseOnExit {
 		return true
 	}
@@ -447,27 +453,31 @@ func exeDir() (string, error) {
 	return filepath.Dir(exe), nil
 }
 
-// newLogPath 生成不会与已有日志重名的路径。
+// newLogPath 以 O_EXCL 创建并占用唯一日志文件，再把路径交给 logx.New。
+// 先占位再打开可以避免两个并发实例同时选中同一路径后交错写入。
 func newLogPath(base string) (string, error) {
-	prefix := filepath.Join(base, "logs", "vbs-")
-	if err := os.MkdirAll(filepath.Dir(prefix), 0o755); err != nil {
+	dir := filepath.Join(base, "logs")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	stem := prefix + time.Now().Format("20060102-150405")
+	stem := filepath.Join(dir, "vbs-"+time.Now().Format("20060102-150405"))
 	for i := 1; i <= 1000; i++ {
 		p := stem + ".log"
 		if i > 1 {
 			p = fmt.Sprintf("%s-%d.log", stem, i)
 		}
-		_, statErr := os.Stat(p)
-		switch {
-		case statErr == nil:
-			continue
-		case errors.Is(statErr, os.ErrNotExist):
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err == nil {
+			_ = f.Close()
 			return p, nil
-		default:
-			return "", statErr
 		}
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if st, statErr := os.Stat(p); statErr == nil && st.IsDir() {
+			continue
+		}
+		return "", err
 	}
 	return "", fmt.Errorf("无法分配唯一日志文件名")
 }
@@ -552,14 +562,43 @@ func (e *env) cleanupLeftoverESP() int {
 	if !winapi.ValidDriveLetter(rec.ESPLetter) {
 		e.log.Warn("执行记录中的 ESP 盘符非法（%q），已清除该字段", rec.ESPLetter)
 		rec.ESPLetter = ""
+		rec.ESPVolumeSerial = 0
 		if err := state.SaveRecord(e.dir, rec); err != nil {
 			e.log.Warn("写执行记录失败: %v", err)
 		}
 		return exitOK
 	}
+	if rec.ESPVolumeSerial != 0 {
+		serial, serialErr := winapi.VolumeSerial(rec.ESPLetter + "\\")
+		if serialErr != nil {
+			if !winapi.IsEFISystemPartition(rec.ESPLetter) {
+				e.log.Warn("记录盘符 %s 已不可用或不是 EFI 系统分区（%v），清理记录", rec.ESPLetter, serialErr)
+				rec.ESPLetter = ""
+				rec.ESPVolumeSerial = 0
+				if err := state.SaveRecord(e.dir, rec); err != nil {
+					e.log.Warn("写执行记录失败: %v", err)
+				}
+				return exitOK
+			}
+			e.log.Error("读取记录盘符 %s 的卷序列号失败: %v", rec.ESPLetter, serialErr)
+			console.Line("  %s", console.C("err", "无法确认上次残留的 ESP 卷身份，请重启后再运行本工具。"))
+			return exitFailure
+		}
+		if serial != rec.ESPVolumeSerial {
+			e.log.Warn("记录中的盘符 %s 已属于其它卷（序列号 %d != %d），跳过卸载并清理记录",
+				rec.ESPLetter, serial, rec.ESPVolumeSerial)
+			rec.ESPLetter = ""
+			rec.ESPVolumeSerial = 0
+			if err := state.SaveRecord(e.dir, rec); err != nil {
+				e.log.Warn("写执行记录失败: %v", err)
+			}
+			return exitOK
+		}
+	}
 	if !winapi.IsEFISystemPartition(rec.ESPLetter) {
 		e.log.Warn("记录中的盘符 %s 已不再是 EFI 系统分区（可能已被其它卷占用），跳过卸载并清理记录", rec.ESPLetter)
 		rec.ESPLetter = ""
+		rec.ESPVolumeSerial = 0
 		if err := state.SaveRecord(e.dir, rec); err != nil {
 			e.log.Warn("写执行记录失败: %v", err)
 		}
@@ -585,6 +624,7 @@ func (e *env) cleanupLeftoverESP() int {
 		e.log.Info("已卸载残留的 EFI 系统分区 %s", rec.ESPLetter)
 	}
 	rec.ESPLetter = ""
+	rec.ESPVolumeSerial = 0
 	if err := state.SaveRecord(e.dir, rec); err != nil {
 		e.log.Warn("写执行记录失败: %v", err)
 	}
@@ -604,6 +644,7 @@ func (e *env) persistExecution(rec *state.RunRecord, ex *vbs.Env) {
 		cp.ESPFileCreated = ex.ESPCreated()
 		cp.ESPBackup = ex.ESPBackupPath()
 		cp.ESPLetter = ex.ESPLetter()
+		cp.ESPVolumeSerial = ex.ESPVolumeSerial()
 	}
 	if err := state.SaveRecord(e.dir, &cp); err != nil {
 		e.log.Warn("写执行记录失败: %v", err)
@@ -784,12 +825,18 @@ func bcdVal(v state.BCDValue) string {
 }
 
 func (e *env) printPlan(p *vbs.Plan) {
-	if p == nil || len(p.Items) == 0 {
-		console.Line("  %s", console.C("ok", "计划为空：当前状态已满足目标，不会执行任何命令。"))
+	if len(p.Items) == 0 {
+		if p.WaitingReboot {
+			console.Line("  %s", console.C("warn", "计划为空：等待重启完成固件确认，不会执行任何命令。"))
+		} else {
+			console.Line("  %s", console.C("ok", "计划为空：不会执行任何命令。"))
+		}
 	} else {
 		deepNote := ""
 		if p.Deep {
 			deepNote = "（含深度阶段）"
+		} else if p.WaitingReboot {
+			deepNote = "（等待重启确认）"
 		}
 		console.Line("  共 %d 步%s", len(p.Items), deepNote)
 		for i, it := range p.Items {
@@ -834,6 +881,11 @@ func (e *env) doDisable() int {
 		console.Line("  %s", console.C("err", "执行记录不可读，已中止（不做任何改动）。请检查或移除 runrecord.json 后重试。"))
 		return exitUsage
 	}
+	if err := validateRecordESPBackup(e.dir, rec); err != nil {
+		e.log.Error("执行记录中的 ESP 备份不可用: %v", err)
+		console.Line("  %s", console.C("err", "执行记录中的 ESP 备份不可用，已中止（不做任何改动）。请恢复备份或移除 runrecord.json 后重试。"))
+		return exitUsage
+	}
 	baseline, baseErr := resolveBaseline(rec)
 	if baseErr != nil {
 		e.log.Error("既有基线快照不可用: %v", baseErr)
@@ -850,14 +902,19 @@ func (e *env) doDisable() int {
 	console.Blank()
 
 	if p.Empty() {
-		if s.Running() || s.VBSConfigured() {
-			e.log.Warn("VBS 仍在运行或已配置，但计划为空")
-			console.Line("  %s", console.C("warn", "VBS 仍在运行或已配置，但没有可执行的改动；请检查策略或固件锁（详见日志）。"))
-		} else {
-			e.log.OK("当前已是关闭状态")
-			console.Line("  %s", console.C("ok", "当前 VBS 已关闭，无需操作。"))
+		if p.WaitingReboot {
+			e.log.OK("上一轮深度阶段已写入，等待重启完成固件确认")
+			console.Line("  %s", console.C("warn", "上一轮深度阶段已写入，等待重启完成固件确认；请先重启，勿在重启前清理引导项。"))
+			return emptyDisableCode(s, p)
 		}
-		return exitOK
+		if s.Running() || s.VBSConfigured() {
+			e.log.Error("VBS 仍在运行或已配置，但无法生成可执行的改动")
+			console.Line("  %s", console.C("err", "无法生成可执行的改动：VBS 仍在运行/已配置。请检查策略、固件锁或日志。"))
+			return emptyDisableCode(s, p)
+		}
+		e.log.OK("当前已是关闭状态")
+		console.Line("  %s", console.C("ok", "当前 VBS 已关闭，无需操作。"))
+		return emptyDisableCode(s, p)
 	}
 	if !e.opts.yes {
 		if !console.Confirm("确认执行以上改动？") {
@@ -898,11 +955,10 @@ func (e *env) doDisable() int {
 		*intent = *rec
 	}
 	intent.SnapshotPath = snapPath
-	intent.StageA = false
-	intent.Deep = false
 	intent.InProgress = true
 	intent.Completed = false
 	intent.ESPLetter = ""
+	intent.ESPVolumeSerial = 0
 	if err := state.SaveRecord(e.dir, intent); err != nil {
 		e.log.Error("写执行记录失败，已中止: %v", err)
 		console.Line("  %s", console.C("err", "写执行记录失败，已中止（不做任何改动）"))
@@ -921,10 +977,16 @@ func (e *env) doDisable() int {
 		r.ESPFileCreated = ex.ESPCreated()
 		r.ESPBackup = ex.ESPBackupPath()
 		r.ESPLetter = ex.ESPLetter()
+		r.ESPVolumeSerial = ex.ESPVolumeSerial()
+		if err == nil {
+			applyDisableSuccess(r, p)
+		}
 	})
+	if saveErr := state.SaveRecord(e.dir, intent); saveErr != nil {
+		e.log.Warn("写执行记录失败: %v", saveErr)
+	}
 	if err != nil {
 		e.log.Error("执行失败: %v", err)
-		_ = state.SaveRecord(e.dir, intent)
 		console.Blank()
 		console.Line("  %s", console.C("err", "执行失败："+err.Error()))
 		for _, f := range ex.RollbackFailures() {
@@ -932,13 +994,6 @@ func (e *env) doDisable() int {
 		}
 		console.Line("  %s", console.C("dim", "详情见日志 "+e.opts.logPath))
 		return exitFailure
-	}
-	e.updateRecord(intent, func(r *state.RunRecord) {
-		r.StageA = p.ModifiesConfig
-		r.Deep = p.Deep
-	})
-	if err := state.SaveRecord(e.dir, intent); err != nil {
-		e.log.Warn("写执行记录失败: %v", err)
 	}
 
 	after := e.collect()
@@ -967,7 +1022,7 @@ func (e *env) doDisable() int {
 		console.Line("  %s", console.C("dim", "· 待重启确认："+pn))
 	}
 	if p.ModifiesConfig {
-		e.printRebootAdvice(p.Deep)
+		e.printRebootAdvice(p.Deep || p.WaitingReboot)
 	} else {
 		console.Line("  %s", console.C("ok", "本次仅清理遗留项，无需重启。"))
 	}
@@ -977,12 +1032,32 @@ func (e *env) doDisable() int {
 	return exitOK
 }
 
+// emptyDisableCode 返回空计划的退出码：等待重启确认或已经关闭为成功；
+// 仍有目标未达成、但无法生成改动时为失败。
+func emptyDisableCode(s *state.State, p *vbs.Plan) int {
+	if p.WaitingReboot {
+		return exitOK
+	}
+	if s.Running() || s.VBSConfigured() {
+		return exitFailure
+	}
+	return exitOK
+}
+
+// applyDisableSuccess 把一次成功关闭的结果写入执行记录。
+// 处于“等待重启确认”状态时，Deep 必须保留为 true，避免下一次运行把
+// 待确认的 bootsequence/SecConfig 当作遗留项清理。
+func applyDisableSuccess(r *state.RunRecord, p *vbs.Plan) {
+	r.StageA = p.ModifiesConfig
+	r.Deep = p.Deep || p.WaitingReboot
+}
+
 func (e *env) printRebootAdvice(deep bool) {
 	console.Blank()
 	console.Line("  需要重启才会生效：手动重启，或执行  shutdown /r /t 0")
 	if deep {
 		console.Line("  %s", console.C("warn", "深度阶段会在重启时进入固件确认界面，按屏幕提示确认（常见按键为 F3）。"))
-		console.Line("  %s", console.C("warn", "该流程仅对 Credential Guard 有官方文档；内存完整性/VBS 的 UEFI 锁可能仍需在 BIOS 中关闭 Secure Boot。"))
+		console.Line("  %s", console.C("warn", "该流程仅对 Credential Guard 有官方文档；内存完整性 UEFI 锁的官方路径是在 BIOS 中关闭 Secure Boot；VBS 根锁没有官方关闭路径，深度阶段可能无效。"))
 	}
 	console.Line("  重启后再运行一次本工具确认状态。")
 	console.Line("  %s", console.C("dim", "注意：hypervisorlaunchtype=off 会让 Hyper-V / WSL2 / Docker / Windows 沙盒不可用，可用菜单 2 还原。"))
@@ -1012,10 +1087,15 @@ func (e *env) loadRestoreTarget() (*state.Snapshot, vbs.ESPPlan, error) {
 	}
 	esp := vbs.ESPPlan{}
 	if rec != nil && rec.SnapshotPath != "" && samePath(rec.SnapshotPath, snapPath) {
-		esp = vbs.ESPPlan{Known: rec.ESPFileCreated || rec.ESPBackup != "",
-			Created: rec.ESPFileCreated, Backup: rec.ESPBackup}
-		if esp.Backup != "" {
-			if err := validateBackup(e.dir, esp.Backup); err != nil {
+		backup := rec.ESPBackup
+		if rec.ESPFileCreated {
+			// 原始 ESP 上没有文件时不需要备份；忽略异常/陈旧的备份路径。
+			backup = ""
+		}
+		esp = vbs.ESPPlan{Known: rec.ESPFileCreated || backup != "",
+			Created: rec.ESPFileCreated, Backup: backup}
+		if backup != "" {
+			if err := validateBackup(e.dir, backup); err != nil {
 				return nil, vbs.ESPPlan{}, fmt.Errorf("ESP 备份不可用，已拒绝还原: %w", err)
 			}
 		}
@@ -1033,29 +1113,16 @@ func samePath(a, b string) bool {
 }
 
 func validateBackup(base, p string) error {
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return err
+	return vbs.ValidateBackupPath(filepath.Join(base, "backup"), p)
+}
+
+// validateRecordESPBackup 只校验执行记录声明的、确实需要的 ESP 备份。
+// ESPFileCreated=true 表示原始 ESP 上没有文件，备份路径无意义，应忽略。
+func validateRecordESPBackup(base string, rec *state.RunRecord) error {
+	if rec == nil || rec.ESPFileCreated || rec.ESPBackup == "" {
+		return nil
 	}
-	root, err := filepath.Abs(filepath.Join(base, "backup"))
-	if err != nil {
-		return err
-	}
-	rel, err := filepath.Rel(root, abs)
-	if err != nil {
-		return err
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-		return fmt.Errorf("备份路径不在程序目录 backup\\ 下: %s", p)
-	}
-	st, err := os.Stat(abs)
-	if err != nil {
-		return err
-	}
-	if st.IsDir() {
-		return fmt.Errorf("备份路径是目录: %s", p)
-	}
-	return nil
+	return validateBackup(base, rec.ESPBackup)
 }
 
 func (e *env) doRestore() int {
@@ -1122,8 +1189,6 @@ func (e *env) doRestore() int {
 	}
 	rec.InProgress = true
 	rec.Completed = false
-	rec.StageA = false
-	rec.Deep = false
 	if err := state.SaveRecord(e.dir, rec); err != nil {
 		e.log.Error("写执行记录失败，已中止: %v", err)
 		console.Line("  %s", console.C("err", "写执行记录失败，已中止（不做任何改动）"))
@@ -1143,6 +1208,7 @@ func (e *env) doRestore() int {
 			r.ESPFileCreated = ex.ESPCreated()
 			r.ESPBackup = ex.ESPBackupPath()
 			r.ESPLetter = ex.ESPLetter()
+			r.ESPVolumeSerial = ex.ESPVolumeSerial()
 		})
 		_ = state.SaveRecord(e.dir, rec)
 		console.Line("  %s", console.C("err", "还原失败："+err.Error()))
@@ -1150,12 +1216,6 @@ func (e *env) doRestore() int {
 			console.Line("  %s", console.C("err", "回滚未完成，需要人工处理："+f))
 		}
 		return exitFailure
-	}
-
-	// 还原成功后复位执行记录：下一次关闭会创建新的基线快照。
-	leftover := &state.RunRecord{ESPLetter: ex.ESPLetter()}
-	if err := state.SaveRecord(e.dir, leftover); err != nil {
-		e.log.Warn("复位执行记录失败: %v", err)
 	}
 
 	after := e.collect()
@@ -1168,25 +1228,60 @@ func (e *env) doRestore() int {
 	for _, f := range ex.RollbackFailures() {
 		bad = append(bad, "回滚未完成，需要人工处理: "+f)
 	}
-	e.log.OK("还原完成")
-	console.Blank()
-	console.Line("  %s", console.C("ok", "已按快照还原，需要重启才会生效。"))
+	if len(bad) == 0 {
+		// 只有回读校验通过后才复位执行记录：下一次关闭会创建新的基线快照。
+		leftover := &state.RunRecord{ESPLetter: ex.ESPLetter(), ESPVolumeSerial: ex.ESPVolumeSerial()}
+		if err := state.SaveRecord(e.dir, leftover); err != nil {
+			e.log.Warn("复位执行记录失败: %v", err)
+			// 至少清掉旧基线路径与阶段标记，避免下一次关闭误用旧记录。
+			e.updateRecord(rec, func(r *state.RunRecord) {
+				r.InProgress = false
+				r.Completed = true
+				r.StageA = false
+				r.Deep = false
+				r.SnapshotPath = ""
+				r.ESPFileCreated = ex.ESPCreated()
+				r.ESPBackup = ex.ESPBackupPath()
+				r.ESPLetter = ex.ESPLetter()
+				r.ESPVolumeSerial = ex.ESPVolumeSerial()
+			})
+			if err := state.SaveRecord(e.dir, rec); err != nil {
+				e.log.Error("写回退执行记录失败: %v", err)
+			}
+		}
+		e.log.OK("还原完成")
+		console.Blank()
+		console.Line("  %s", console.C("ok", "已按快照还原，需要重启才会生效。"))
+	} else {
+		// 保留基线与 ESP 状态，便于重试或使用 --restore-from 回退。
+		e.updateRecord(rec, func(r *state.RunRecord) {
+			r.InProgress = false
+			r.Completed = false
+			r.ESPFileCreated = ex.ESPCreated()
+			r.ESPBackup = ex.ESPBackupPath()
+			r.ESPLetter = ex.ESPLetter()
+			r.ESPVolumeSerial = ex.ESPVolumeSerial()
+		})
+		if err := state.SaveRecord(e.dir, rec); err != nil {
+			e.log.Warn("写执行记录失败: %v", err)
+		}
+		e.log.Warn("还原后回读校验未通过: %v", bad)
+		console.Blank()
+		console.Line("  %s", console.C("err", "还原步骤已执行，但回读校验未达标；执行记录已保留，可修复后重试。"))
+		for _, b := range bad {
+			console.Line("    - %s", b)
+		}
+	}
 	if deepEvidence {
 		e.log.Warn("本次还原涉及深度阶段：快照只还原注册表/BCD/ESP，无法恢复 SecConfig 改写的固件 VBS/CG 持久化策略")
 		console.Line("  %s", console.C("warn", "注意：深度阶段可能已改写固件中的 VBS/CG 持久化策略；快照无法恢复该固件状态。"))
 		console.Line("  %s", console.C("dim", "这通常表现为之后普通关闭可直接生效；如需恢复原安全策略，请在 Windows 安全中心/BIOS 重新启用。"))
 	}
 	if len(bad) > 0 {
-		e.log.Warn("还原后回读校验未通过: %v", bad)
-		console.Line("  %s", console.C("warn", "还原后回读校验未达标："))
-		for _, b := range bad {
-			console.Line("    - %s", b)
-		}
-	}
-	console.Line("  重启后请再运行一次本工具确认状态。")
-	if len(bad) > 0 {
+		console.Line("  修复或重试后再重启确认。")
 		return exitFailure
 	}
+	console.Line("  重启后请再运行一次本工具确认状态。")
 	return exitOK
 }
 
@@ -1279,7 +1374,7 @@ func (e *env) menu() int {
 			s = e.collect()
 		}
 		console.Blank()
-		console.Line("%s", console.C("head", "VbsSwitch "+appVer+"  ·  仅关闭/还原 VBS 与内存完整性"))
+		console.Line("%s", console.C("head", "VbsSwitch "+appVer+"  ·  关闭/还原 VBS、内存完整性与凭据保护"))
 		console.Line("%s", strings.Repeat("=", 74))
 		if s != nil {
 			e.printState(s)
@@ -1298,7 +1393,7 @@ func (e *env) menu() int {
 		}
 		console.Line("  日志        %s", e.opts.logPath)
 		console.Rule(74)
-		console.Line("  1) 关闭 VBS / 内存完整性")
+		console.Line("  1) 关闭 VBS / 内存完整性 / 凭据保护")
 		console.Line("  2) 还原到关闭前的状态（基于快照）")
 		console.Line("  3) 退出")
 		console.Blank()
@@ -1318,11 +1413,7 @@ func (e *env) menu() int {
 			s = e.cached
 		case "2":
 			s = nil
-			if code := e.doRestore(); code != exitOK {
-				lastResult = code
-			} else {
-				lastResult = exitOK
-			}
+			lastResult = e.doRestore()
 			console.Pause("按回车返回菜单……")
 			s = e.cached
 		case "3", "q", "exit":

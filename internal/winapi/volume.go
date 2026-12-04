@@ -20,14 +20,14 @@ func ValidDriveLetter(s string) bool {
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
 }
 
-// VolumeFileSystem 返回盘符根目录的文件系统名（例如 "NTFS"、"FAT32"）。
-func VolumeFileSystem(root string) (string, error) {
+// volumeInfo 返回卷序列号与文件系统名。序列号用于区分盘符被复用后的不同卷。
+func volumeInfo(root string) (uint32, string, error) {
 	if !strings.HasSuffix(root, "\\") {
 		root += "\\"
 	}
 	p, err := syscall.UTF16PtrFromString(root)
 	if err != nil {
-		return "", err
+		return 0, "", err
 	}
 	var serial, maxComponent, flags uint32
 	var fsBuf [64]uint16
@@ -40,9 +40,21 @@ func VolumeFileSystem(root string) (string, error) {
 		uintptr(unsafe.Pointer(&fsBuf[0])),
 		uintptr(len(fsBuf)))
 	if r == 0 {
-		return "", fmt.Errorf("读取卷 %s 信息失败: %v", root, errno)
+		return 0, "", fmt.Errorf("读取卷 %s 信息失败: %v", root, errno)
 	}
-	return syscall.UTF16ToString(fsBuf[:]), nil
+	return serial, syscall.UTF16ToString(fsBuf[:]), nil
+}
+
+// VolumeFileSystem 返回盘符根目录的文件系统名（例如 "NTFS"、"FAT32"）。
+func VolumeFileSystem(root string) (string, error) {
+	_, fs, err := volumeInfo(root)
+	return fs, err
+}
+
+// VolumeSerial 返回卷序列号，用于校验记录的 ESP 盘符仍指向同一个卷。
+func VolumeSerial(root string) (uint32, error) {
+	serial, _, err := volumeInfo(root)
+	return serial, err
 }
 
 // IsEFISystemPartition 判断盘符是否像一个已挂载的 EFI 系统分区：

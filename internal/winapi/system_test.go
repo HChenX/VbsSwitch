@@ -134,6 +134,20 @@ func TestValidDriveLetter(t *testing.T) {
 	}
 }
 
+func TestVolumeSerial(t *testing.T) {
+	a, err := VolumeSerial("C:\\")
+	if err != nil {
+		t.Fatalf("读取 C: 序列号失败: %v", err)
+	}
+	b, err := VolumeSerial("C:\\")
+	if err != nil {
+		t.Fatalf("再次读取 C: 序列号失败: %v", err)
+	}
+	if a != b {
+		t.Fatalf("同一卷的序列号不一致: %d != %d", a, b)
+	}
+}
+
 func TestVolumeFileSystem(t *testing.T) {
 	fs, err := VolumeFileSystem("C:\\")
 	if err != nil {

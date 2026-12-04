@@ -26,6 +26,7 @@ const (
 	KeyPolicy       = `SOFTWARE\Policies\Microsoft\Windows\DeviceGuard`
 	KeySecureBoot   = `SYSTEM\CurrentControlSet\Control\SecureBoot\State`
 	KeyCurVersion   = `SOFTWARE\Microsoft\Windows NT\CurrentVersion`
+	KeyPrefetch     = `SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters`
 )
 
 // RegTarget 表示需要采集的一个注册表值。
@@ -151,6 +152,29 @@ func (v RegValue) SameAs(o RegValue) bool {
 	return bytes.Equal(v.Data, o.Data)
 }
 
+// Validate 校验一个快照注册表值是否包含其类型所要求的数据。
+// 快照可以来自文件（包括 --restore-from），因此不能把缺失的 DWORD/字符串
+// 静默当成 0 或空串写回注册表。
+func (v RegValue) Validate() error {
+	if v.Key == "" || v.Name == "" {
+		return fmt.Errorf("注册表项缺少 key 或 name")
+	}
+	if !v.Exists {
+		return nil
+	}
+	switch v.EffectiveType() {
+	case winapi.REG_DWORD:
+		if v.Dword == nil {
+			return fmt.Errorf("注册表 %s\\%s 存在但缺少 DWORD 数据", v.Key, v.Name)
+		}
+	case winapi.REG_SZ, winapi.REG_EXPAND_SZ:
+		if v.Str == nil {
+			return fmt.Errorf("注册表 %s\\%s 存在但缺少字符串数据", v.Key, v.Name)
+		}
+	}
+	return nil
+}
+
 // BCDValue 是 BCD 中一个键值的存在性快照。
 type BCDValue struct {
 	Exists bool   `json:"exists"`
@@ -177,6 +201,32 @@ func (e SecEntry) FieldSet(name, value string, set *bool) bool {
 		return *set
 	}
 	return strings.TrimSpace(value) != ""
+}
+
+// Validate 校验 SecConfig 条目的快照字段。字段存在时不允许为空，
+// 否则还原会生成空的 bcdedit 参数。
+func (e SecEntry) Validate() error {
+	if !e.Exists {
+		return nil
+	}
+	if !e.FieldSet("path", e.Path, e.PathSet) || strings.TrimSpace(e.Path) == "" {
+		return fmt.Errorf("SecConfig 引导项缺少 path")
+	}
+	fields := []struct {
+		name  string
+		value string
+		set   *bool
+	}{
+		{"description", e.Description, e.DescriptionSet},
+		{"device", e.Device, e.DeviceSet},
+		{"loadoptions", e.LoadOptions, e.LoadOptionsSet},
+	}
+	for _, f := range fields {
+		if e.FieldSet(f.name, f.value, f.set) && strings.TrimSpace(f.value) == "" {
+			return fmt.Errorf("SecConfig 字段 %s 存在但值为空", f.name)
+		}
+	}
+	return nil
 }
 
 // BCDState 是启动配置快照。
@@ -254,8 +304,8 @@ func (s *State) VBSConfigured() bool {
 	if v, ok := s.Get(KeyDeviceGuard, "EnableVirtualizationBasedSecurity"); ok && v.Exists && v.DwordOr(0) == 1 {
 		return true
 	}
-	for _, id := range []int{1, 2, 3} {
-		if containsInt(s.SvcsConfigured, id) {
+	for _, id := range s.SvcsConfigured {
+		if id > 0 {
 			return true
 		}
 	}
@@ -374,18 +424,43 @@ func (s *State) PolicySwitchesEnabled() bool {
 // RebootedSince 判断「执行记录写入之后是否重启过」。
 var uptimeSeconds = winapi.UptimeSeconds
 
+// bootID 读取 Windows 的启动计数（PrefetchParameters\BootId）。
+// 官方文档说明该计数在每次成功启动时递增；读取失败时返回 0，
+// RebootedSince 会回退到运行时长判断。
+var bootID = readBootID
+
+func readBootID() uint32 {
+	v, err := winapi.HKLMRead(KeyPrefetch, "BootId")
+	if err != nil || !v.Exists {
+		return 0
+	}
+	d, ok := v.Dword()
+	if !ok {
+		return 0
+	}
+	return d
+}
+
 func RebootedSince(rec *RunRecord) bool {
 	if rec == nil || rec.UpdatedAt == "" {
 		return false
 	}
+	// 优先比较启动标识：同一启动周期内即使墙钟跳变、运行时长增长，也不会误判。
+	curBoot := bootID()
 	up := uptimeSeconds()
+	if rec.BootID != 0 && curBoot != 0 {
+		if rec.BootID != curBoot {
+			return true
+		}
+		// BootId 相同仍以运行时长变小作为重启证据，覆盖快速启动/计数未递增的情况。
+		return rec.UptimeSeconds > 0 && up < rec.UptimeSeconds
+	}
 	// 运行时长变小一定是重启过。
 	if rec.UptimeSeconds > 0 && up < rec.UptimeSeconds {
 		return true
 	}
-	// 运行时长也可能在重启后又超过记录值（例如第一次开机不久就写入记录，
-	// 重启后过一段时间才再次运行工具）。此时用「记录时间 vs 当前开机时间」判断：
-	// 当前开机时间晚于记录时间，说明记录属于上一次启动。
+	// 兼容没有 BootID 的旧记录：运行时长可能在重启后又超过记录值，
+	// 此时用「记录时间 vs 当前开机时间」判断。该回退路径受墙钟跳变影响。
 	t, err := time.Parse(time.RFC3339, rec.UpdatedAt)
 	if err != nil {
 		return false
@@ -665,7 +740,7 @@ func pendingReboot() (bool, error) {
 }
 
 // probeVBS 通过 Win32_DeviceGuard 读取 VBS 与安全服务状态。
-// WMI 在部分机器上可能很慢，因此优先 pwsh 并设超时；超时后降级为注册表推断。
+// WMI 在部分机器上可能很慢，因此优先使用 Windows PowerShell 并设超时；超时后降级为注册表推断。
 func probeVBS(s *State, l *logx.Logger) {
 	const script = `$ErrorActionPreference='Stop'
 $g = Get-CimInstance -Namespace 'root\Microsoft\Windows\DeviceGuard' -ClassName Win32_DeviceGuard -ErrorAction Stop
