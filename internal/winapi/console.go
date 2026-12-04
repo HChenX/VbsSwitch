@@ -7,13 +7,14 @@ import (
 )
 
 var (
-	procGetStdHandle       = kernel32.NewProc("GetStdHandle")
-	procGetConsoleMode     = kernel32.NewProc("GetConsoleMode")
-	procSetConsoleMode     = kernel32.NewProc("SetConsoleMode")
-	procGetConsoleCP       = kernel32.NewProc("GetConsoleCP")
-	procGetConsoleOutputCP = kernel32.NewProc("GetConsoleOutputCP")
-	procSetConsoleCP       = kernel32.NewProc("SetConsoleCP")
-	procSetConsoleOutputCP = kernel32.NewProc("SetConsoleOutputCP")
+	procGetStdHandle          = kernel32.NewProc("GetStdHandle")
+	procGetConsoleMode        = kernel32.NewProc("GetConsoleMode")
+	procSetConsoleMode        = kernel32.NewProc("SetConsoleMode")
+	procGetConsoleCP          = kernel32.NewProc("GetConsoleCP")
+	procGetConsoleOutputCP    = kernel32.NewProc("GetConsoleOutputCP")
+	procSetConsoleCP          = kernel32.NewProc("SetConsoleCP")
+	procSetConsoleOutputCP    = kernel32.NewProc("SetConsoleOutputCP")
+	procGetConsoleProcessList = kernel32.NewProc("GetConsoleProcessList")
 )
 
 const (
@@ -84,6 +85,18 @@ func enableConsole(stdout, stderr syscall.Handle) bool {
 	}
 	savedConsole = st
 	return st.vtOn
+}
+
+// OwnsConsole 判断当前进程是否独占一个控制台窗口。
+// 由资源管理器双击/快捷方式启动时，控制台里只有本进程；从 cmd、PowerShell、
+// Windows Terminal 启动时控制台里还有 shell，进程退出后窗口不会消失。
+// 没有控制台（输出被重定向或 GUI 父进程未分配控制台）时返回 false。
+func OwnsConsole() bool {
+	var pids [8]uint32
+	r, _, _ := procGetConsoleProcessList.Call(
+		uintptr(unsafe.Pointer(&pids[0])),
+		uintptr(len(pids)))
+	return r == 1
 }
 
 // RestoreConsole 恢复 EnableConsole 之前的控制台代码页与输出模式。可重复调用。

@@ -9,6 +9,7 @@ import (
 
 var (
 	kernel32                = syscall.NewLazyDLL("kernel32.dll")
+	user32                  = syscall.NewLazyDLL("user32.dll")
 	procMultiByteToWideChar = kernel32.NewProc("MultiByteToWideChar")
 	procGetOEMCP            = kernel32.NewProc("GetOEMCP")
 	procGetACP              = kernel32.NewProc("GetACP")

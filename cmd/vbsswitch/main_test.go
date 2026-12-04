@@ -205,12 +205,29 @@ func TestHasFlag(t *testing.T) {
 	}
 }
 
-func TestIsExplorerParent(t *testing.T) {
-	if !isExplorerParent("explorer.exe") || !isExplorerParent("EXPLORER.EXE") {
-		t.Fatalf("资源管理器应按大小写不敏感识别")
+func TestShouldPauseOnExit(t *testing.T) {
+	cases := []struct {
+		name        string
+		code        int
+		hasArgs     bool
+		ownsConsole bool
+		elevated    bool
+		pauseFlag   bool
+		want        bool
+	}{
+		{"双击带参数成功", exitOK, true, true, false, false, true},
+		{"双击带参数失败", exitFailure, true, true, false, false, true},
+		{"cmd 带参数", exitOK, true, false, false, false, false},
+		{"双击无参数成功", exitOK, false, true, false, false, false},
+		{"双击无参数失败", exitFailure, false, true, false, false, true},
+		{"提权子进程无标志", exitOK, true, true, true, false, false},
+		{"提权子进程有标志", exitOK, false, true, true, true, true},
+		{"显式暂停标志", exitOK, false, false, false, true, true},
 	}
-	if isExplorerParent("cmd.exe") || isExplorerParent("") || isExplorerParent("powershell.exe") {
-		t.Fatalf("非资源管理器不应触发暂停")
+	for _, c := range cases {
+		if got := shouldPauseOnExit(c.code, c.hasArgs, c.ownsConsole, c.elevated, c.pauseFlag); got != c.want {
+			t.Errorf("%s: shouldPauseOnExit(...) = %v, want %v", c.name, got, c.want)
+		}
 	}
 }
 

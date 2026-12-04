@@ -19,7 +19,7 @@ import (
 	"vbsswitch/internal/winapi"
 )
 
-const appVer = "1.1.2"
+const appVer = "1.1.3"
 
 // 退出码。
 const (
@@ -41,6 +41,7 @@ type options struct {
 	restoreFrom string
 	logPath     string
 	elevated    bool
+	pauseOnExit bool
 	diag        bool
 }
 
@@ -59,12 +60,25 @@ type env struct {
 
 func main() { os.Exit(run()) }
 
-func run() int {
+func run() (code int) {
 	// 控制台代码页必须在任何中文输出（含 -h / 参数错误）前切到 UTF-8；退出时恢复。
 	console.ColorEnabled = winapi.EnableConsole()
 	defer winapi.RestoreConsole()
 
 	opts := &options{}
+	// 双击/快捷方式启动时控制台只属于本进程，退出后窗口会立即消失。
+	// 从 cmd/PowerShell/Windows Terminal 启动时控制台里还有 shell，不需要暂停。
+	ownsConsole := winapi.OwnsConsole()
+	suppressExitPause := false
+	defer func() {
+		if suppressExitPause {
+			return
+		}
+		if shouldPauseOnExit(code, len(os.Args) > 1, ownsConsole, opts.elevated, opts.pauseOnExit) {
+			pauseAtExit(code)
+		}
+	}()
+
 	fs, showVer := newFlagSet(opts)
 	basicStop := installBasicInterrupt()
 	if err := fs.Parse(os.Args[1:]); err != nil {
@@ -123,7 +137,6 @@ func run() int {
 					emitJSONError("需要以完整提升的管理员令牌运行", priv, "")
 				}
 				fmt.Fprintln(os.Stderr, lowIntegrityAdvice(exe))
-				pauseIfLaunchedFromExplorer()
 				return exitPrivilege
 			}
 			// 父进程也是低完整性：通常是沙箱/受限终端；继续尝试并在失败时给出提示。
@@ -136,7 +149,6 @@ func run() int {
 			}
 			fmt.Fprintf(os.Stderr, "已请求提权，但令牌仍不满足要求（%s）。\n", priv)
 			fmt.Fprintln(os.Stderr, "请从资源管理器右键「以管理员身份运行」，或使用普通管理员控制台。")
-			pauseIfLaunchedFromExplorer()
 			return exitPrivilege
 		case opts.check && opts.jsonOut:
 			basicStop()
@@ -150,19 +162,23 @@ func run() int {
 			}
 			fmt.Printf("需要管理员权限（%s），正在请求提升……\n", priv)
 			args := append(append([]string{}, absolutizeArgs(os.Args[1:])...), "--elevated")
-			code, exErr := winapi.RunElevatedAndWait(self, args)
+			// 子进程使用独立控制台；由父进程决定是否让它暂停。
+			if ownsConsole {
+				args = append(args, "--pause-on-exit")
+			}
+			childCode, exErr := winapi.RunElevatedAndWait(self, args)
 			basicStop()
 			if exErr != nil {
 				fmt.Fprintln(os.Stderr, "提权失败:", exErr)
 				fmt.Fprintln(os.Stderr, "请从资源管理器右键「以管理员身份运行」，或使用普通管理员控制台。")
-				pauseIfLaunchedFromExplorer()
 				return exitPrivilege
 			}
-			if code == exitPrivilege {
+			// 子进程已完成提示（或父进程本身没有可关闭的控制台），父进程不再重复暂停。
+			suppressExitPause = true
+			if childCode == exitPrivilege {
 				fmt.Fprintln(os.Stderr, "提权后的进程仍不满足权限要求；请从资源管理器右键「以管理员身份运行」。")
-				pauseIfLaunchedFromExplorer()
 			}
-			return code
+			return childCode
 		}
 	}
 
@@ -172,6 +188,10 @@ func run() int {
 		mtx, code := acquireInstanceMutex()
 		if code != exitOK {
 			basicStop()
+			if code == exitBusy {
+				// 已经用消息框明确提示过，不再追加“按回车退出”。
+				suppressExitPause = true
+			}
 			return code
 		}
 		defer mtx.Close()
@@ -255,6 +275,7 @@ func newFlagSet(opts *options) (*flag.FlagSet, *bool) {
 	fs.StringVar(&opts.restoreFrom, "restore-from", "", "指定快照文件进行还原")
 	fs.StringVar(&opts.logPath, "log", "", "指定日志文件路径")
 	fs.BoolVar(&opts.elevated, "elevated", false, "内部使用：表示已经尝试过提权")
+	fs.BoolVar(&opts.pauseOnExit, "pause-on-exit", false, "内部使用：退出前等待用户确认")
 	fs.BoolVar(&opts.diag, "diag", false, "输出令牌与权限诊断信息后退出")
 	showVer := fs.Bool("version", false, "打印版本后退出")
 	fs.Usage = func() {
@@ -284,26 +305,50 @@ func validateOptions(o *options) error {
 	return nil
 }
 
-// isExplorerParent 判断当前进程是否由资源管理器（双击）启动。
-func isExplorerParent(name string) bool { return strings.EqualFold(name, "explorer.exe") }
-
-// pauseIfLaunchedFromExplorer 在双击启动且即将退出时等待回车，避免窗口一闪而过。
-func pauseIfLaunchedFromExplorer() {
-	if _, name := winapi.ParentProcess(); !isExplorerParent(name) {
-		return
+// shouldPauseOnExit 判断退出前是否必须等待用户确认。
+// ownsConsole 为 true 表示窗口由本进程独占，退出后就会消失；从 cmd/PowerShell
+// 启动时窗口属于 shell，不需要暂停。带参数或非 0 退出码时必须保留窗口。
+func shouldPauseOnExit(code int, hasArgs, ownsConsole, elevated, pauseOnExit bool) bool {
+	if pauseOnExit {
+		return true
 	}
+	if elevated {
+		// 提权子进程由父进程通过 --pause-on-exit 明确控制，避免命令行自动化被阻塞。
+		return false
+	}
+	if !ownsConsole {
+		return false
+	}
+	return hasArgs || code != exitOK
+}
+
+// pauseAtExit 在独占控制台时等待回车。stdin 不是交互式控制台（管道、重定向、
+// 无桌面会话）时不阻塞，避免命令行自动化被看不见的模态框卡住。
+func pauseAtExit(code int) {
 	st, err := os.Stdin.Stat()
 	if err != nil || st.Mode()&os.ModeCharDevice == 0 {
 		return
 	}
-	console.Pause("按回车键退出……")
+	prompt := "按回车键退出……"
+	if code != exitOK {
+		prompt = fmt.Sprintf("执行结束（退出码 %d），按回车键退出……", code)
+	}
+	console.Pause(prompt)
+}
+
+// showInstanceBusy 用控制台 + 消息框双重提示，避免双击启动的第二实例一闪而退。
+func showInstanceBusy(text string) {
+	fmt.Fprintln(os.Stderr, text)
+	winapi.MessageBox("VbsSwitch 已在运行",
+		text+"\n\n请切换到已打开的 VbsSwitch 窗口完成当前操作；\n如果找不到窗口，它可能正在执行系统修改，请等待其结束后再试。",
+		winapi.MBOK|winapi.MBIconWarning|winapi.MBSetForeground|winapi.MBTopMost)
 }
 
 // acquireInstanceMutex 获取单实例互斥体。返回退出码；exitOK 表示已持有。
 func acquireInstanceMutex() (*winapi.Mutex, int) {
 	mtx, already, err := winapi.AcquireMutex(`Global\VbsSwitch.Run`)
 	if errors.Is(err, winapi.ErrMutexAccessDenied) {
-		fmt.Fprintln(os.Stderr, "已有另一个用户会话在运行 VbsSwitch，请等待其结束。")
+		showInstanceBusy("已有另一个用户会话在运行 VbsSwitch。")
 		return nil, exitBusy
 	}
 	if err != nil {
@@ -316,7 +361,7 @@ func acquireInstanceMutex() (*winapi.Mutex, int) {
 	}
 	if already {
 		mtx.Close()
-		fmt.Fprintln(os.Stderr, "已有另一个 VbsSwitch 实例在运行，请等待其结束。")
+		showInstanceBusy("已有另一个 VbsSwitch 实例在运行。")
 		return nil, exitBusy
 	}
 	return mtx, exitOK
